@@ -2,28 +2,39 @@
 #include "utils.h"
 
 #include <SDL3/SDL.h>
+
 #define VOLK_IMPLEMENTATION
 #include <volk/volk.h>
 
 #define VMA_IMPLEMENTATION
 #include <vma/vk_mem_alloc.h>
 
+#include <glm/gtc/type_ptr.hpp>
+#include <stb_image.h>
+#include <tiny_gltf_v3.h>
+
 #include <iostream>
+#include <print>
+#include <unordered_map>
 
 void Application::showError(const std::string &errorMessage) const {
   SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Error", errorMessage.c_str(),
-                           window);
+                           m_window);
 }
 
 bool Application::initialize() {
   SDL_InitSubSystem(SDL_INIT_VIDEO);
 
-  window = SDL_CreateWindow("Vulkan Test", width, height,
-                            SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE);
-  if (!window) {
+  m_window = SDL_CreateWindow("Vulkan Test", m_width, m_height,
+                              SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE);
+  if (!m_window) {
     showError("Error creating window");
     return false;
   }
+
+  // Setup renderer
+  m_nodeWorld.initialize(1024);   // Maximum node world size
+  m_nodeRenderStack.reserve(128); // Render stack per-frame size
 
   if (!initializeVulkan()) {
     return false;
@@ -32,80 +43,755 @@ bool Application::initialize() {
   return true;
 }
 
+bool Application::loadData() {
+  // Preallocate memory for vertex and index data
+  constexpr size_t vertexBufferBytes = 64 * 1024 * 1024; // 64MB vertex budget
+  constexpr size_t indexBufferBytes = 32 * 1024 * 1024;  // 32MB index budget
+  constexpr size_t totalVerts = vertexBufferBytes / sizeof(Vertex);
+  constexpr size_t totalIndices = indexBufferBytes / sizeof(uint32_t);
+  m_vertices.resize(totalVerts);
+  m_indices.resize(totalIndices);
+
+  // Fallback 1x1 white texture base color texture (0-index in texture array)
+  uint32_t whitePixelData = 0xFFFFFFFF; // RGBA
+  Image whitePixel{
+      .width = 1,
+      .height = 1,
+      .channels = 4,
+      .data = reinterpret_cast<unsigned char *>(&whitePixelData),
+  };
+
+  VkCommandBuffer whiteImgCmdBuff = startTransientCommandBuffer();
+  auto [whiteImageId, whiteStagingBuffer] =
+      createImage(whiteImgCmdBuff, whitePixel.data, whitePixel.width,
+                  whitePixel.height, whitePixel.channels);
+  m_whitePixelImageId = whiteImageId;
+  submitTransientCommandBuffer(whiteImgCmdBuff); // Submit and wait
+  vmaDestroyBuffer(m_vmaAllocator, whiteStagingBuffer.vkBuffer,
+                   whiteStagingBuffer.allocation);
+
+  // Fallback texture sampler
+  VkSamplerCreateInfo samplerInfo{
+      .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+      .magFilter = VK_FILTER_NEAREST,
+      .minFilter = VK_FILTER_NEAREST,
+      .addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT,
+      .addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT,
+      .addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT,
+      .compareEnable = VK_FALSE,
+  };
+  VkSampler sampler = nullptr;
+  if (vkCreateSampler(m_device, &samplerInfo, nullptr, &sampler) !=
+      VK_SUCCESS) {
+    showError("Unable to create texture sampler");
+    return false;
+  }
+
+  // Store sampler and get ID
+  m_samplers.push_back(sampler);
+  uint32_t whiteSamplerId = m_samplers.size();
+
+  m_textures.push_back(Texture{
+      .imageId = m_whitePixelImageId,
+      .samplerId = whiteSamplerId,
+  });
+
+  // Start loading scene data
+  loadGltf(RESOURCES_PATH "models/Sponza/glTF/Sponza.gltf");
+
+  // Scale root node
+  Node &root = m_nodeWorld.getNode(m_rootNodeId);
+  root.setScale(glm::vec3(0.01, 0.01, 0.01));
+  root.setTranslation(glm::vec3(0, -5, 0));
+
+  // Staging buffers for geo data
+  GPUBuffer vertexBufferStage =
+      createBuffer(VK_BUFFER_USAGE_TRANSFER_SRC_BIT, vertexBufferBytes, true,
+                   VMA_MEMORY_USAGE_AUTO);
+  if (!vertexBufferStage.vkBuffer) {
+    showError("Error creating vertex staging buffer");
+    return false;
+  }
+  GPUBuffer indexBufferStage =
+      createBuffer(VK_BUFFER_USAGE_TRANSFER_SRC_BIT, indexBufferBytes, true,
+                   VMA_MEMORY_USAGE_AUTO);
+  if (!indexBufferStage.vkBuffer) {
+    showError("Error creating index staging buffer");
+    return false;
+  }
+
+  // Device local buffers
+  GPUBuffer vertexBuffer =
+      createBuffer(VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+                       VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                   vertexBufferBytes, false, VMA_MEMORY_USAGE_AUTO);
+  if (!vertexBuffer.vkBuffer) {
+    showError("Error creating vertex buffer");
+    return false;
+  }
+  m_vertexBufferId = addBuffer(vertexBuffer);
+  mapCopyBufferData(vertexBufferStage, 0, m_vertices.data(), vertexBufferBytes);
+
+  GPUBuffer indexBuffer = createBuffer(
+      VK_BUFFER_USAGE_INDEX_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+      indexBufferBytes, false, VMA_MEMORY_USAGE_AUTO);
+  if (!indexBuffer.vkBuffer) {
+    showError("Error creating index buffer");
+    return false;
+  }
+  m_indexBufferId = addBuffer(indexBuffer);
+  mapCopyBufferData(indexBufferStage, 0, m_indices.data(), indexBufferBytes);
+
+  // Copy staged geo data to VRAM
+  VkCommandBuffer geoCmdBuffer = startTransientCommandBuffer();
+  VkBufferCopy buffCopyVerts{
+      .srcOffset = 0,
+      .dstOffset = 0,
+      .size = vertexBufferBytes,
+  };
+  vkCmdCopyBuffer(geoCmdBuffer, vertexBufferStage.vkBuffer,
+                  vertexBuffer.vkBuffer, 1, &buffCopyVerts);
+  VkBufferCopy buffCopyIndices{
+      .srcOffset = 0,
+      .dstOffset = 0,
+      .size = indexBufferBytes,
+  };
+  vkCmdCopyBuffer(geoCmdBuffer, indexBufferStage.vkBuffer, indexBuffer.vkBuffer,
+                  1, &buffCopyIndices);
+  submitTransientCommandBuffer(geoCmdBuffer); // Submit and wait
+
+  // Delete staging geo buffers
+  vmaDestroyBuffer(m_vmaAllocator, vertexBufferStage.vkBuffer,
+                   vertexBufferStage.allocation);
+  vmaDestroyBuffer(m_vmaAllocator, indexBufferStage.vkBuffer,
+                   indexBufferStage.allocation);
+
+  updateTextureDescriptors();
+
+  // Material buffer
+  const size_t matDataBytes = m_materials.size() * sizeof(Material);
+  GPUBuffer matBuffer =
+      createBuffer(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                       VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                   matDataBytes, true, VMA_MEMORY_USAGE_AUTO);
+  if (!matBuffer.vkBuffer) {
+    showError("Error creating material buffer");
+    return false;
+  }
+  m_matBufferId = addBuffer(matBuffer);
+  mapCopyBufferData(matBuffer, 0, m_materials.data(), matDataBytes);
+
+  return true;
+}
+
+VkCommandBuffer Application::startTransientCommandBuffer() {
+  // Allocate the transient command buffer
+  VkCommandBufferAllocateInfo cmdAllocInfo{
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+      .commandPool = m_commandPool,
+      .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+      .commandBufferCount = 1,
+  };
+
+  VkCommandBuffer commandBuffer = nullptr;
+  if (vkAllocateCommandBuffers(m_device, &cmdAllocInfo, &commandBuffer) !=
+      VK_SUCCESS) {
+    showError("Unable to allocate command buffer");
+    return nullptr;
+  }
+
+  // Begin command buffer
+  VkCommandBufferBeginInfo beginInfo{
+      .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+      .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+  };
+  if (vkBeginCommandBuffer(commandBuffer, &beginInfo) != VK_SUCCESS) {
+    showError("Unable to begin command buffer");
+    vkFreeCommandBuffers(m_device, m_commandPool, 1, &commandBuffer);
+    return nullptr;
+  }
+
+  return commandBuffer;
+}
+
+void Application::submitTransientCommandBuffer(VkCommandBuffer commandBuffer) {
+  vkEndCommandBuffer(commandBuffer);
+
+  VkSubmitInfo submitInfo{
+      .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+      .commandBufferCount = 1,
+      .pCommandBuffers = &commandBuffer,
+  };
+
+  vkQueueSubmit(m_gfxQueue, 1, &submitInfo, nullptr);
+  vkQueueWaitIdle(m_gfxQueue);
+  vkFreeCommandBuffers(m_device, m_commandPool, 1, &commandBuffer);
+}
+
+void Application::loadGltf(const std::string &filepath) {
+  if (!std::filesystem::exists(filepath)) {
+    std::print("File doesn't exist: {}\n", filepath);
+    return;
+  }
+
+  std::print(" ** Loading GLTF: {}\n", filepath);
+
+  // Load and parse GLTF
+  tg3_model model;
+  tg3_parse_options opts;
+  tg3_error_stack errors;
+
+  tg3_parse_options_init(&opts);
+  tg3_error_stack_init(&errors);
+  tg3_error_code parseResult =
+      tg3_parse_file(&model, &errors, filepath.c_str(), filepath.size(), &opts);
+  if (parseResult != TG3_OK) {
+    std::print("Error parsing glTF file, errors found:\n");
+    for (int i = 0; i < errors.count; i++) {
+      std::print("{}\n", errors.entries[i].message);
+    }
+    tg3_error_stack_free(&errors);
+    return;
+  }
+  tg3_error_stack_free(&errors);
+
+  std::filesystem::path imageDir =
+      std::filesystem::path(filepath).parent_path();
+  std::vector<Image> images =
+      loadImages(model, imageDir); // Load images into RAM
+  std::vector<uint32_t> imageIds =
+      uploadImages(images); // Upload images to VRAM
+  // Free image memory after uploading to VRAM
+  for (const Image &image : images) {
+    stbi_image_free(image.data);
+  }
+
+  std::vector<uint32_t> samplerIds = loadSamplers(model);
+  std::vector<uint32_t> textureIds = loadTextures(model, imageIds, samplerIds);
+  std::vector<uint32_t> materialIds = loadMaterials(model, textureIds);
+  std::vector<uint32_t> meshIds = loadMeshes(model, materialIds);
+
+  // Import scene nodes
+  const tg3_scene *scene =
+      &model.scenes[(model.default_scene != -1) ? model.default_scene : 0];
+
+  // Iterate over the scene's root nodes, attach to existing root node (if
+  // present)
+  for (int i = 0; i < scene->nodes_count; i++) {
+    uint32_t nodeId = importNode(m_nodeWorld, model, scene->nodes[i], 0,
+                                 m_lastRootNodeId, meshIds);
+    if (!m_rootNodeId) { // First root node
+      m_rootNodeId = nodeId;
+      m_lastRootNodeId = nodeId;
+    } else {
+      m_lastRootNodeId = nodeId;
+    }
+  }
+
+  tg3_model_free(&model);
+  std::print("GLTF Loading Successful\n\n");
+}
+
+std::vector<Image>
+Application::loadImages(const tg3_model &model,
+                        const std::filesystem::path &imageDir) {
+  std::vector<Image> images(model.images_count);
+  for (int i = 0; i < model.images_count; i++) {
+    Image &img = images[i];
+    std::filesystem::path imagePath = imageDir / model.images[i].uri.data;
+    std::print("Loading image {}/{}: {}\n", i + 1, model.images_count,
+               model.images[i].uri.data);
+    img.data = stbi_load(imagePath.string().c_str(), &img.width, &img.height,
+                         &img.channels, 4);
+    if (!img.data) {
+      showError("Failed to load image: " + imagePath.string());
+    }
+  }
+  return images; // Vector is moved into calling code
+}
+
+std::vector<uint32_t>
+Application::uploadImages(const std::vector<Image> &images) {
+  VkCommandBuffer commandBuffer = startTransientCommandBuffer();
+  std::vector<GPUBuffer> stagingBuffers;
+  stagingBuffers.reserve(images.size());
+
+  // Upload images to GPU textures
+  std::vector<uint32_t> imageIds(images.size());
+  for (int i = 0; i < images.size(); i++) {
+    const Image &image = images[i];
+    if (image.data) {
+      auto [imageId, stagingTexBuffer] =
+          createImage(commandBuffer, image.data, image.width, image.height, 4);
+      imageIds[i] = imageId;
+      stagingBuffers.push_back(stagingTexBuffer);
+    } else {
+      imageIds[i] = m_whitePixelImageId; // Fallback to white pixel texture
+    }
+  }
+
+  submitTransientCommandBuffer(commandBuffer); // Submit and wait
+
+  // Cleanup staging buffers
+  for (GPUBuffer &stageBuff : stagingBuffers) {
+    vmaDestroyBuffer(m_vmaAllocator, stageBuff.vkBuffer, stageBuff.allocation);
+  }
+
+  return imageIds;
+}
+
+std::vector<uint32_t> Application::loadSamplers(const tg3_model &model) {
+  std::vector<uint32_t> samplerIds(model.samplers_count);
+  for (int i = 0; i < model.samplers_count; i++) {
+    const tg3_sampler &tg3Sampler = model.samplers[i];
+
+    // Mapping TG3 values to VK
+    static const std::unordered_map<
+        int32_t, std::tuple<VkFilter, VkSamplerMipmapMode, float>>
+        filterMap{
+            {TG3_TEXTURE_FILTER_NEAREST,
+             {VK_FILTER_NEAREST, VK_SAMPLER_MIPMAP_MODE_NEAREST, 0.25f}},
+            {TG3_TEXTURE_FILTER_LINEAR,
+             {VK_FILTER_LINEAR, VK_SAMPLER_MIPMAP_MODE_NEAREST, 0.25f}},
+            {TG3_TEXTURE_FILTER_LINEAR_MIPMAP_LINEAR,
+             {VK_FILTER_LINEAR, VK_SAMPLER_MIPMAP_MODE_LINEAR,
+              VK_LOD_CLAMP_NONE}},
+            {TG3_TEXTURE_FILTER_NEAREST_MIPMAP_NEAREST,
+             {VK_FILTER_NEAREST, VK_SAMPLER_MIPMAP_MODE_NEAREST,
+              VK_LOD_CLAMP_NONE}},
+            {TG3_TEXTURE_FILTER_NEAREST_MIPMAP_LINEAR,
+             {VK_FILTER_NEAREST, VK_SAMPLER_MIPMAP_MODE_LINEAR,
+              VK_LOD_CLAMP_NONE}},
+            {TG3_TEXTURE_FILTER_LINEAR_MIPMAP_NEAREST,
+             {VK_FILTER_LINEAR, VK_SAMPLER_MIPMAP_MODE_NEAREST,
+              VK_LOD_CLAMP_NONE}},
+    };
+    static const std::unordered_map<int32_t, VkSamplerAddressMode> wrapMap{
+        {TG3_TEXTURE_WRAP_REPEAT, VK_SAMPLER_ADDRESS_MODE_REPEAT},
+        {TG3_TEXTURE_WRAP_CLAMP_TO_EDGE, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE},
+        {TG3_TEXTURE_WRAP_MIRRORED_REPEAT,
+         VK_SAMPLER_ADDRESS_MODE_MIRRORED_REPEAT},
+    };
+
+    // Create sampler
+    VkSamplerCreateInfo samplerInfo{
+        .sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+        .magFilter = (tg3Sampler.mag_filter == -1)
+                         ? VK_FILTER_LINEAR
+                         : std::get<0>(filterMap.at(tg3Sampler.mag_filter)),
+        .minFilter = (tg3Sampler.min_filter == -1)
+                         ? VK_FILTER_LINEAR
+                         : std::get<0>(filterMap.at(tg3Sampler.min_filter)),
+        .mipmapMode = (tg3Sampler.min_filter == -1)
+                          ? VK_SAMPLER_MIPMAP_MODE_LINEAR
+                          : std::get<1>(filterMap.at(tg3Sampler.min_filter)),
+        .addressModeU = (tg3Sampler.wrap_s == -1)
+                            ? VK_SAMPLER_ADDRESS_MODE_REPEAT
+                            : wrapMap.at(tg3Sampler.wrap_s),
+        .addressModeV = (tg3Sampler.wrap_t == -1)
+                            ? VK_SAMPLER_ADDRESS_MODE_REPEAT
+                            : wrapMap.at(tg3Sampler.wrap_t),
+        .addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT,
+        .compareEnable = VK_FALSE,
+        .minLod = 0.0f,
+        .maxLod = (tg3Sampler.min_filter == -1)
+                      ? VK_LOD_CLAMP_NONE
+                      : std::get<2>(filterMap.at(tg3Sampler.min_filter)),
+    };
+
+    VkSampler sampler = nullptr;
+    if (vkCreateSampler(m_device, &samplerInfo, nullptr, &sampler) !=
+        VK_SUCCESS) {
+      showError("Unable to create texture sampler");
+      samplerIds[i] = m_textures[0].samplerId; // Fallback texture's sampler
+    } else {
+      m_samplers.push_back(sampler);
+      samplerIds[i] = m_samplers.size();
+    }
+  }
+
+  return samplerIds;
+}
+
+std::vector<uint32_t>
+Application::loadTextures(const tg3_model &model,
+                          const std::vector<uint32_t> &imageIds,
+                          const std::vector<uint32_t> &samplerIds) {
+  assert(m_textures.size() + model.textures_count <= MaxTextures &&
+         "Exceeding max texture count");
+
+  std::vector<uint32_t> textureIds(model.textures_count);
+  for (int i = 0; i < model.textures_count; i++) {
+    const tg3_texture &tex = model.textures[i];
+    m_textures.push_back(Texture{
+        .imageId = imageIds[tex.source],
+        .samplerId = samplerIds[tex.sampler],
+    });
+    textureIds[i] = m_textures.size();
+  }
+
+  return textureIds;
+}
+
+std::vector<uint32_t>
+Application::loadMaterials(const tg3_model &model,
+                           const std::vector<uint32_t> &textureIds) {
+  std::vector<uint32_t> materialIds(model.materials_count);
+  for (int i = 0; i < model.materials_count; i++) {
+    const tg3_material *tg3mat = &model.materials[i];
+    m_materials.push_back(Material{
+        .baseColor =
+            glm::vec4(tg3mat->pbr_metallic_roughness.base_color_factor[0],
+                      tg3mat->pbr_metallic_roughness.base_color_factor[1],
+                      tg3mat->pbr_metallic_roughness.base_color_factor[2],
+                      tg3mat->pbr_metallic_roughness.base_color_factor[3]),
+        .textureIndex =
+            (tg3mat->pbr_metallic_roughness.base_color_texture.index != -1)
+                ? (textureIds[tg3mat->pbr_metallic_roughness.base_color_texture
+                                  .index] -
+                   1)
+                : 0,
+    });
+    materialIds[i] = m_materials.size();
+  }
+
+  return materialIds;
+}
+
+std::vector<uint32_t>
+Application::loadMeshes(const tg3_model &model,
+                        const std::vector<uint32_t> &materialIds) {
+  std::vector<uint32_t> meshIds(model.meshes_count);
+  // Load all glTF mesh and primitive data
+  for (int i = 0; i < model.meshes_count; i++) {
+    Mesh mesh;
+    const tg3_mesh *tg3mesh = &model.meshes[i];
+    mesh.name =
+        (tg3mesh->name.data != nullptr) ? tg3mesh->name.data : "No Name";
+
+    // Lambda to perform attribute data copy
+    auto writeAttribute = [this, &model]<typename T>(
+                              T Vertex::*member, const tg3_str_int_pair *attr) {
+      const tg3_accessor *accessor = &model.accessors[attr->value];
+      const tg3_buffer_view *bufferView =
+          &model.buffer_views[accessor->buffer_view];
+      const tg3_buffer *buffer = &model.buffers[bufferView->buffer];
+      const size_t bufferOffset =
+          bufferView->byte_offset + accessor->byte_offset;
+      const size_t stride =
+          (bufferView->byte_stride != 0) ? bufferView->byte_stride : sizeof(T);
+
+      for (uint64_t idx = 0; idx < accessor->count; idx++) {
+        const size_t elementOffset = bufferOffset + idx * stride;
+        const float *data =
+            reinterpret_cast<const float *>(buffer->data.data + elementOffset);
+        if constexpr (std::is_same<T, glm::vec3>()) {
+          m_vertices[m_vertOffset + idx].*member =
+              glm::vec3(data[0], data[1], data[2]);
+        } else if constexpr (std::is_same<T, glm::vec2>()) {
+          m_vertices[m_vertOffset + idx].*member = glm::vec2(data[0], data[1]);
+        }
+      }
+    };
+
+    // Copy vertex data
+    mesh.subMeshes.resize(tg3mesh->primitives_count);
+    for (int s = 0; s < tg3mesh->primitives_count; s++) {
+      const tg3_primitive *primitive = &tg3mesh->primitives[s];
+      mesh.subMeshes[s].materialId = materialIds[primitive->material];
+      mesh.subMeshes[s].vertexStart = m_vertOffset;
+
+      for (int a = 0; a < primitive->attributes_count; a++) {
+        const tg3_str_int_pair *attr = &primitive->attributes[a];
+        if (strcmp(attr->key.data, "POSITION") == 0) {
+          const tg3_accessor *accessor = &model.accessors[attr->value];
+          assert(accessor->type == TG3_TYPE_VEC3 &&
+                 accessor->component_type == TG3_COMPONENT_TYPE_FLOAT);
+          assert(m_vertOffset + accessor->count <= m_vertices.size() &&
+                 "Not enough space to load vertices");
+
+          mesh.subMeshes[s].vertexCount = accessor->count;
+          writeAttribute(&Vertex::position, attr);
+        } else if (strcmp(attr->key.data, "NORMAL") == 0) {
+          const tg3_accessor *accessor = &model.accessors[attr->value];
+          assert(accessor->type == TG3_TYPE_VEC3 &&
+                 accessor->component_type == TG3_COMPONENT_TYPE_FLOAT);
+
+          writeAttribute(&Vertex::normal, attr);
+        } else if (strcmp(attr->key.data, "COLOR_0") == 0) {
+          const tg3_accessor *accessor = &model.accessors[attr->value];
+          assert(accessor->type == TG3_TYPE_VEC3 ||
+                 accessor->type == TG3_TYPE_VEC4);
+          assert(accessor->component_type == TG3_COMPONENT_TYPE_FLOAT);
+
+          writeAttribute(&Vertex::color, attr);
+        } else if (strcmp(attr->key.data, "TEXCOORD_0") == 0) {
+          const tg3_accessor *accessor = &model.accessors[attr->value];
+          assert(accessor->type == TG3_TYPE_VEC2 &&
+                 accessor->component_type == TG3_COMPONENT_TYPE_FLOAT);
+
+          writeAttribute(&Vertex::uv, attr);
+        }
+      }
+      m_vertOffset += mesh.subMeshes[s].vertexCount;
+
+      // Copy index data
+      if (primitive->indices != -1) {
+        const tg3_accessor *accessor = &model.accessors[primitive->indices];
+        const tg3_buffer_view *bufferView =
+            &model.buffer_views[accessor->buffer_view];
+        const tg3_buffer *buffer = &model.buffers[bufferView->buffer];
+        assert(m_idxOffset + accessor->count <= m_indices.size() &&
+               "Not enough space for indices");
+
+        mesh.subMeshes[s].indexStart = m_idxOffset;
+        mesh.subMeshes[s].indexCount = accessor->count;
+
+        if (accessor->component_type == TG3_COMPONENT_TYPE_UNSIGNED_INT) {
+          const uint32_t *buffData = reinterpret_cast<const uint32_t *>(
+              buffer->data.data + bufferView->byte_offset +
+              accessor->byte_offset);
+          memcpy(&m_indices[m_idxOffset], buffData,
+                 accessor->count * sizeof(uint32_t));
+        } else if (accessor->component_type ==
+                   TG3_COMPONENT_TYPE_UNSIGNED_SHORT) {
+          const uint16_t *buffData = reinterpret_cast<const uint16_t *>(
+              buffer->data.data + bufferView->byte_offset +
+              accessor->byte_offset);
+          for (uint64_t idx = 0; idx < accessor->count; idx++) {
+            m_indices[m_idxOffset + idx] = static_cast<uint32_t>(buffData[idx]);
+          }
+        }
+        m_idxOffset += mesh.subMeshes[s].indexCount;
+      }
+    }
+    m_meshes.push_back(std::move(mesh));
+    meshIds[i] = m_meshes.size();
+  }
+
+  return meshIds;
+}
+
+uint32_t Application::importNode(NodeWorld &nodeWorld, const tg3_model &model,
+                                 int32_t nodeIndex, uint32_t parentId,
+                                 uint32_t prevSiblingId,
+                                 std::vector<uint32_t> &meshIds) {
+  const tg3_node &tg3Node = model.nodes[nodeIndex];
+
+  auto [node, nodeId] = nodeWorld.createNode();
+  node.parentId = parentId;
+
+  if (tg3Node.has_matrix) {
+    glm::mat4 transform(1);
+    float *transformPtr = glm::value_ptr(transform);
+    for (int i = 0; i < 16; i++) {
+      transformPtr[i] = static_cast<float>(tg3Node.matrix[i]);
+    }
+    node.setTransform(transform);
+  } else {
+    glm::vec3 translation(tg3Node.translation[0], tg3Node.translation[1],
+                          tg3Node.translation[2]);
+    glm::quat rotation(tg3Node.rotation[3], tg3Node.rotation[0],
+                       tg3Node.rotation[1], tg3Node.rotation[2]);
+    glm::vec3 scale(tg3Node.scale[0], tg3Node.scale[1], tg3Node.scale[2]);
+
+    node.setTranslation(translation);
+    node.setRotation(rotation);
+    node.setScale(scale);
+  }
+
+  if (tg3Node.mesh != -1) {
+    node.meshId = meshIds[tg3Node.mesh];
+  }
+
+  if (prevSiblingId) {
+    nodeWorld.getNode(prevSiblingId).nextSiblingId = nodeId;
+  }
+
+  // Iterate through child nodes
+  uint32_t lastChildId = 0;
+  for (int i = 0; i < tg3Node.children_count; i++) {
+    int32_t childIndex = tg3Node.children[i];
+    lastChildId =
+        importNode(nodeWorld, model, childIndex, nodeId, lastChildId, meshIds);
+
+    // Set parent's first child id field
+    if (!node.firstChildId) {
+      node.firstChildId = lastChildId;
+    }
+  }
+
+  return nodeId;
+}
+
+uint32_t Application::addBuffer(const GPUBuffer &buffer) {
+  m_buffers.push_back(buffer);
+  uint32_t bufferId = m_buffers.size();
+  return bufferId;
+}
+
+void Application::updateTextureDescriptors() const {
+  // Create combined image & sampler descriptor writes for all textures
+  std::vector<VkDescriptorImageInfo> imageDescriptors;
+  imageDescriptors.reserve(m_textures.size());
+  for (const Texture &texture : m_textures) {
+    imageDescriptors.push_back({
+        .sampler = m_samplers[texture.samplerId - 1],
+        .imageView = m_images[texture.imageId - 1].imageView,
+        .imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+    });
+  }
+  VkWriteDescriptorSet descSetWrite{
+      .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+      .dstSet = m_globalDescSet,
+      .dstBinding = 0,
+      .dstArrayElement = 0,
+      .descriptorCount = static_cast<uint32_t>(imageDescriptors.size()),
+      .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+      .pImageInfo = imageDescriptors.data(),
+  };
+  vkUpdateDescriptorSets(m_device, 1, &descSetWrite, 0, nullptr);
+}
+
 void Application::shutdown() {
   // Wait in case resources are in use
-  vkDeviceWaitIdle(device);
+  vkDeviceWaitIdle(m_device);
+
+  // Cleanup descriptor layouts and pool
+  vkDestroyDescriptorSetLayout(m_device, m_globalDSLayout, nullptr);
+  vkDestroyDescriptorPool(m_device, m_descPool, nullptr);
+
+  // Delete textures and samplers
+  for (auto &img : m_images) {
+    vkDestroyImageView(m_device, img.imageView, nullptr);
+    vkDestroyImage(m_device, img.image, nullptr);
+    vmaFreeMemory(m_vmaAllocator, img.allocation);
+  }
+  for (VkSampler sampler : m_samplers) {
+    vkDestroySampler(m_device, sampler, nullptr);
+  }
+
+  // Delete buffers
+  for (auto &buff : m_buffers) {
+    vkDestroyBuffer(m_device, buff.vkBuffer, nullptr);
+    vmaFreeMemory(m_vmaAllocator, buff.allocation);
+  }
 
   // Cleanup frame/sync object
-  if (timelineSemaphore) {
-    vkDestroySemaphore(device, timelineSemaphore, nullptr);
+  if (m_timelineSemaphore) {
+    vkDestroySemaphore(m_device, m_timelineSemaphore, nullptr);
   }
-  for (FrameResources &res : frameResources) {
-    vkDestroySemaphore(device, res.imageAcquiredSemaphore, nullptr);
-    vkDestroyCommandPool(device, res.commandPool,
+  for (FrameResources &res : m_frameResources) {
+    vkDestroySemaphore(m_device, res.imageAcquiredSemaphore, nullptr);
+    vkDestroyCommandPool(m_device, res.commandPool,
                          nullptr); // Destroys buffers implicitly
+
+    // Indirect draw
+    vmaUnmapMemory(m_vmaAllocator, res.indirectDrawBuffer.allocation);
+    vkDestroyBuffer(m_device, res.indirectDrawBuffer.vkBuffer, nullptr);
+    vmaFreeMemory(m_vmaAllocator, res.indirectDrawBuffer.allocation);
+
+    // Render items
+    vmaUnmapMemory(m_vmaAllocator, res.renderItemBuffer.allocation);
+    vkDestroyBuffer(m_device, res.renderItemBuffer.vkBuffer, nullptr);
+    vmaFreeMemory(m_vmaAllocator, res.renderItemBuffer.allocation);
   }
+  // Cleanup command buffer pool
+  vkDestroyCommandPool(m_device, m_commandPool, nullptr);
 
   // Cleanup pipeline
-  if (pipelineLayout) {
-    vkDestroyPipelineLayout(device, pipelineLayout, nullptr);
+  if (m_pipelineLayout) {
+    vkDestroyPipelineLayout(m_device, m_pipelineLayout, nullptr);
   }
-  if (pipeline) {
-    vkDestroyPipeline(device, pipeline, nullptr);
+  if (m_pipeline) {
+    vkDestroyPipeline(m_device, m_pipeline, nullptr);
   }
 
   // Cleanup shaders
-  if (vertShader) {
-    vkDestroyShaderModule(device, vertShader, nullptr);
+  if (m_vertShader) {
+    vkDestroyShaderModule(m_device, m_vertShader, nullptr);
   }
-  if (fragShader) {
-    vkDestroyShaderModule(device, fragShader, nullptr);
+  if (m_fragShader) {
+    vkDestroyShaderModule(m_device, m_fragShader, nullptr);
   }
 
   // Cleanup swapchain
   destroySwapchain();
 
   // VMA
-  if (vmaAllocator) {
-    vmaDestroyAllocator(vmaAllocator);
+  if (m_vmaAllocator) {
+    vmaDestroyAllocator(m_vmaAllocator);
   }
 
   // Cleanup Vulkan
-  if (surface) {
-    vkDestroySurfaceKHR(vulkanInstance, surface, nullptr);
+  if (m_surface) {
+    vkDestroySurfaceKHR(m_vulkanInstance, m_surface, nullptr);
   }
 
-  if (device) {
-    vkDestroyDevice(device, nullptr);
+  if (m_device) {
+    vkDestroyDevice(m_device, nullptr);
   }
 
-  if (vulkanInstance) {
-    vkDestroyInstance(vulkanInstance, nullptr);
+  if (m_vulkanInstance) {
+    vkDestroyInstance(m_vulkanInstance, nullptr);
   }
   volkFinalize();
 
   // Cleanup SDL
-  if (window) {
-    SDL_DestroyWindow(window);
+  if (m_window) {
+    SDL_DestroyWindow(m_window);
   }
   SDL_Quit();
 }
 
 void Application::run() {
-  running = true;
+  m_running = true;
 
-  while (running) {
+  const bool *keys = SDL_GetKeyboardState(nullptr);
+  uint64_t prevTime = SDL_GetTicks();
 
-    SDL_Event event{0};
+  while (m_running) {
+    uint64_t nowTime = SDL_GetTicks();
+    const float deltaTime = (nowTime - prevTime) / 1000.0f;
+    prevTime = nowTime;
+
     // Event handling
+    SDL_Event event{0};
     while (SDL_PollEvent(&event)) {
       if (event.type == SDL_EVENT_QUIT) {
-        running = false;
+        m_running = false;
         break;
       } else if (event.type == SDL_EVENT_WINDOW_RESIZED) {
-        width = event.window.data1;
-        height = event.window.data2;
+        m_width = event.window.data1;
+        m_height = event.window.data2;
       }
+    }
+
+    // Handle basic cam movement
+    constexpr float speed = 1.0f;
+    constexpr float epsilon = 0.01f;
+    constexpr float pitchLimit = glm::half_pi<float>() - epsilon;
+
+    if (keys[SDL_SCANCODE_A]) {
+      m_camYaw += speed * deltaTime;
+    }
+    if (keys[SDL_SCANCODE_D]) {
+      m_camYaw -= speed * deltaTime;
+    }
+    if (keys[SDL_SCANCODE_W]) {
+      m_camDistance -= speed * deltaTime;
+      m_camDistance = std::max(m_camDistance, epsilon);
+    }
+    if (keys[SDL_SCANCODE_S]) {
+      m_camDistance += speed * deltaTime;
+    }
+    if (keys[SDL_SCANCODE_UP]) {
+      m_camPitch += speed * deltaTime;
+      m_camPitch = std::clamp(m_camPitch, -pitchLimit, pitchLimit);
+    }
+    if (keys[SDL_SCANCODE_DOWN]) {
+      m_camPitch -= speed * deltaTime;
+      m_camPitch = std::clamp(m_camPitch, -pitchLimit, pitchLimit);
     }
 
     render();
@@ -123,7 +809,7 @@ bool Application::initializeVulkan() {
     return false;
   }
 
-  if (physicalDevice = findPhysicalDevice(); !physicalDevice) {
+  if (m_physicalDevice = findPhysicalDevice(); !m_physicalDevice) {
     showError("Unable to find an appropriate physical device");
     return false;
   }
@@ -133,7 +819,7 @@ bool Application::initializeVulkan() {
     return false;
   }
 
-  if (!createDevice(physicalDevice)) {
+  if (!createDevice(m_physicalDevice)) {
     showError("Couldn't create the logical GPU device");
     return false;
   }
@@ -143,7 +829,7 @@ bool Application::initializeVulkan() {
     return false;
   }
 
-  if (!createSwapchain(width, height)) {
+  if (!createSwapchain(m_width, m_height)) {
     showError("Unable to create swapchain");
     return false;
   }
@@ -153,7 +839,12 @@ bool Application::initializeVulkan() {
     return false;
   }
 
-  if (pipeline = createGraphicsPipeline(); !pipeline) {
+  if (!createDescriptorSets()) {
+    showError("Error creating descriptor sets");
+    return false;
+  }
+
+  if (m_pipeline = createGraphicsPipeline(); !m_pipeline) {
     showError("Unable to initialize the graphics pipeline");
     return false;
   }
@@ -165,6 +856,11 @@ bool Application::initializeVulkan() {
 
   if (!createCommandBuffers()) {
     showError("Couldn't create command buffer objects");
+    return false;
+  }
+
+  if (!createIndirectDrawBuffers()) {
+    showError("Couldn't create buffers for indirect-drawing");
     return false;
   }
 
@@ -202,17 +898,18 @@ bool Application::createVulkanInstance() {
       .ppEnabledExtensionNames = extensions,
   };
 
-  if (vkCreateInstance(&instCreateInfo, nullptr, &vulkanInstance) !=
+  if (vkCreateInstance(&instCreateInfo, nullptr, &m_vulkanInstance) !=
       VK_SUCCESS) {
     return false;
   }
 
-  volkLoadInstance(vulkanInstance);
+  volkLoadInstance(m_vulkanInstance);
   return true;
 }
 
 bool Application::createSurface() {
-  if (!SDL_Vulkan_CreateSurface(window, vulkanInstance, nullptr, &surface)) {
+  if (!SDL_Vulkan_CreateSurface(m_window, m_vulkanInstance, nullptr,
+                                &m_surface)) {
     return false;
   }
   return true;
@@ -221,9 +918,9 @@ bool Application::createSurface() {
 VkPhysicalDevice Application::findPhysicalDevice() {
   // Enumerate all physical devices
   uint32_t physDeviceCount = 0;
-  vkEnumeratePhysicalDevices(vulkanInstance, &physDeviceCount, nullptr);
+  vkEnumeratePhysicalDevices(m_vulkanInstance, &physDeviceCount, nullptr);
   std::vector<VkPhysicalDevice> physicalDevices(physDeviceCount);
-  vkEnumeratePhysicalDevices(vulkanInstance, &physDeviceCount,
+  vkEnumeratePhysicalDevices(m_vulkanInstance, &physDeviceCount,
                              physicalDevices.data());
 
   // Choose a device
@@ -244,10 +941,10 @@ VkPhysicalDevice Application::findPhysicalDevice() {
 
   // Ensure the desired swapchain format is supported
   uint32_t formatCount = 0;
-  vkGetPhysicalDeviceSurfaceFormatsKHR(physicalDevice, surface, &formatCount,
+  vkGetPhysicalDeviceSurfaceFormatsKHR(physicalDevice, m_surface, &formatCount,
                                        nullptr);
   std::vector<VkSurfaceFormatKHR> surfaceFormats(formatCount);
-  vkGetPhysicalDeviceSurfaceFormatsKHR(physicalDevice, surface, &formatCount,
+  vkGetPhysicalDeviceSurfaceFormatsKHR(physicalDevice, m_surface, &formatCount,
                                        surfaceFormats.data());
 
   bool formatSupported = false;
@@ -268,24 +965,24 @@ VkPhysicalDevice Application::findPhysicalDevice() {
 bool Application::findGraphicsQueue() {
   // Get all queue families
   uint32_t queueFamCount = 0;
-  vkGetPhysicalDeviceQueueFamilyProperties2(physicalDevice, &queueFamCount,
+  vkGetPhysicalDeviceQueueFamilyProperties2(m_physicalDevice, &queueFamCount,
                                             nullptr);
   std::vector<VkQueueFamilyProperties2> queueFamProps(
       queueFamCount, {.sType = VK_STRUCTURE_TYPE_QUEUE_FAMILY_PROPERTIES_2});
-  vkGetPhysicalDeviceQueueFamilyProperties2(physicalDevice, &queueFamCount,
+  vkGetPhysicalDeviceQueueFamilyProperties2(m_physicalDevice, &queueFamCount,
                                             queueFamProps.data());
 
   for (int currentFamIdx = 0; currentFamIdx < queueFamCount; currentFamIdx++) {
     // Ensure it has presentation support
     VkBool32 hasPresentSupport = VK_FALSE;
-    vkGetPhysicalDeviceSurfaceSupportKHR(physicalDevice, currentFamIdx, surface,
-                                         &hasPresentSupport);
+    vkGetPhysicalDeviceSurfaceSupportKHR(m_physicalDevice, currentFamIdx,
+                                         m_surface, &hasPresentSupport);
 
     const auto &props = queueFamProps[currentFamIdx];
     // Ensure it is a GRAPHICS queue with presentation support
     if ((props.queueFamilyProperties.queueFlags & VK_QUEUE_GRAPHICS_BIT) &&
         hasPresentSupport) {
-      gfxQueueFamIdx = currentFamIdx;
+      m_gfxQueueFamIdx = currentFamIdx;
       return true;
     }
   }
@@ -311,7 +1008,16 @@ bool Application::createDevice(VkPhysicalDevice physicalDevice) {
   // Check if what we need is supported
   if (!supportedFeatures13.dynamicRendering ||
       !supportedFeatures13.synchronization2 ||
-      !supportedFeatures12.timelineSemaphore) {
+      !supportedFeatures12.timelineSemaphore ||
+      !supportedFeatures12.bufferDeviceAddress ||
+      !supportedFeatures12.scalarBlockLayout ||
+      !supportedFeatures12.shaderSampledImageArrayNonUniformIndexing ||
+      !supportedFeatures12.descriptorIndexing ||
+      !supportedFeatures12.descriptorBindingSampledImageUpdateAfterBind ||
+      !supportedFeatures12.descriptorBindingPartiallyBound ||
+      !supportedFeatures12.runtimeDescriptorArray ||
+      !supportedFeatures.features.multiDrawIndirect ||
+      !supportedFeatures.features.shaderInt64) {
     showError("Physical device doesn't meet the feature requirements");
     return false;
   }
@@ -330,19 +1036,30 @@ bool Application::createDevice(VkPhysicalDevice physicalDevice) {
   VkPhysicalDeviceVulkan12Features features12{
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
       .pNext = &features13,
+      .descriptorIndexing = VK_TRUE,
+      .shaderSampledImageArrayNonUniformIndexing = VK_TRUE,
+      .descriptorBindingSampledImageUpdateAfterBind = VK_TRUE,
+      .descriptorBindingPartiallyBound = VK_TRUE,
+      .runtimeDescriptorArray = VK_TRUE,
+      .scalarBlockLayout = VK_TRUE,
       .timelineSemaphore = VK_TRUE,
+      .bufferDeviceAddress = VK_TRUE,
   };
   VkPhysicalDeviceFeatures2 features{
       .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2,
       .pNext = &features12,
+      .features{
+          .multiDrawIndirect = VK_TRUE,
+          .shaderInt64 = VK_TRUE,
+      },
   };
 
   // Request the queues we will be using
   float queuePriority = 1.0f;
-  std::vector<uint32_t> queueFamilies{gfxQueueFamIdx};
+  std::vector<uint32_t> queueFamilies{m_gfxQueueFamIdx};
   VkDeviceQueueCreateInfo gfxQueueInfo{
       .sType = VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
-      .queueFamilyIndex = gfxQueueFamIdx,
+      .queueFamilyIndex = m_gfxQueueFamIdx,
       .queueCount = 1,
       .pQueuePriorities = &queuePriority,
   };
@@ -362,14 +1079,14 @@ bool Application::createDevice(VkPhysicalDevice physicalDevice) {
       .pEnabledFeatures = nullptr,
   };
 
-  if (vkCreateDevice(physicalDevice, &devCreateInfo, nullptr, &device) !=
+  if (vkCreateDevice(physicalDevice, &devCreateInfo, nullptr, &m_device) !=
       VK_SUCCESS) {
     return false;
   }
 
   // Get the VkQueue object
-  vkGetDeviceQueue(device, gfxQueueFamIdx, 0, &gfxQueue);
-  if (!gfxQueue) {
+  vkGetDeviceQueue(m_device, m_gfxQueueFamIdx, 0, &m_gfxQueue);
+  if (!m_gfxQueue) {
     showError("Couldn't get the graphics queue");
     return false;
   }
@@ -380,16 +1097,16 @@ bool Application::initializeVMA() {
   VmaVulkanFunctions vmaFuncInfo{};
   VmaAllocatorCreateInfo vmaAllocInfo{
       .flags = VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT,
-      .physicalDevice = physicalDevice,
-      .device = device,
+      .physicalDevice = m_physicalDevice,
+      .device = m_device,
       .pVulkanFunctions = &vmaFuncInfo,
-      .instance = vulkanInstance,
+      .instance = m_vulkanInstance,
       .vulkanApiVersion = VulkanVersion,
   };
 
   vmaImportVulkanFunctionsFromVolk(&vmaAllocInfo, &vmaFuncInfo);
 
-  if (vmaCreateAllocator(&vmaAllocInfo, &vmaAllocator) != VK_SUCCESS) {
+  if (vmaCreateAllocator(&vmaAllocInfo, &m_vmaAllocator) != VK_SUCCESS) {
     return false;
   }
   return true;
@@ -397,12 +1114,12 @@ bool Application::initializeVMA() {
 
 bool Application::createSwapchain(uint32_t width, uint32_t height) {
   // Store swapchain size
-  swapchainWidth = width;
-  swapchainHeight = height;
+  m_swapchainWidth = width;
+  m_swapchainHeight = height;
 
   // Get capabilities of surface
   VkSurfaceCapabilitiesKHR surfaceCaps{};
-  if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physicalDevice, surface,
+  if (vkGetPhysicalDeviceSurfaceCapabilitiesKHR(m_physicalDevice, m_surface,
                                                 &surfaceCaps) != VK_SUCCESS) {
     showError("Couldn't get the surface capabilities");
     return false;
@@ -417,11 +1134,11 @@ bool Application::createSwapchain(uint32_t width, uint32_t height) {
 
   VkSwapchainCreateInfoKHR swapchainCreateInfo{
       .sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR,
-      .surface = surface,
+      .surface = m_surface,
       .minImageCount = requestedImageCount,
       .imageFormat = swapchainFormat,
       .imageColorSpace = VK_COLORSPACE_SRGB_NONLINEAR_KHR,
-      .imageExtent{.width = swapchainWidth, .height = swapchainHeight},
+      .imageExtent{.width = m_swapchainWidth, .height = m_swapchainHeight},
       .imageArrayLayers = 1,
       .imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT,
       .preTransform = surfaceCaps.currentTransform,
@@ -429,25 +1146,25 @@ bool Application::createSwapchain(uint32_t width, uint32_t height) {
       .presentMode = VK_PRESENT_MODE_FIFO_KHR,
   };
 
-  if (vkCreateSwapchainKHR(device, &swapchainCreateInfo, nullptr, &swapchain) !=
-      VK_SUCCESS) {
+  if (vkCreateSwapchainKHR(m_device, &swapchainCreateInfo, nullptr,
+                           &m_swapchain) != VK_SUCCESS) {
     showError("Error creating swapchain");
     return false;
   }
 
   // Get swapchain images
   uint32_t imageCount = 0;
-  vkGetSwapchainImagesKHR(device, swapchain, &imageCount, nullptr);
-  swapchainImages.resize(imageCount);
-  vkGetSwapchainImagesKHR(device, swapchain, &imageCount,
-                          swapchainImages.data());
-  swapchainImageViews.resize(imageCount);
+  vkGetSwapchainImagesKHR(m_device, m_swapchain, &imageCount, nullptr);
+  m_swapchainImages.resize(imageCount);
+  vkGetSwapchainImagesKHR(m_device, m_swapchain, &imageCount,
+                          m_swapchainImages.data());
+  m_swapchainImageViews.resize(imageCount);
 
   // Create swapchain image views
-  for (size_t i = 0; i < swapchainImages.size(); i++) {
+  for (size_t i = 0; i < m_swapchainImages.size(); i++) {
     VkImageViewCreateInfo imgViewInfo{
         .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-        .image = swapchainImages[i],
+        .image = m_swapchainImages[i],
         .viewType = VK_IMAGE_VIEW_TYPE_2D,
         .format = swapchainFormat,
         .subresourceRange{.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
@@ -456,20 +1173,20 @@ bool Application::createSwapchain(uint32_t width, uint32_t height) {
                           .baseArrayLayer = 0,
                           .layerCount = 1},
     };
-    if (vkCreateImageView(device, &imgViewInfo, nullptr,
-                          &swapchainImageViews[i]) != VK_SUCCESS) {
+    if (vkCreateImageView(m_device, &imgViewInfo, nullptr,
+                          &m_swapchainImageViews[i]) != VK_SUCCESS) {
       showError("Error creating swapchain image view");
       return false;
     }
   }
 
   // Semaphores used to signal render completion
-  renderCompleteSemaphores.resize(swapchainImages.size());
-  for (VkSemaphore &semaphore : renderCompleteSemaphores) {
+  m_renderCompleteSemaphores.resize(m_swapchainImages.size());
+  for (VkSemaphore &semaphore : m_renderCompleteSemaphores) {
     VkSemaphoreCreateInfo semaphoreInfo{
         .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
     };
-    if (vkCreateSemaphore(device, &semaphoreInfo, nullptr, &semaphore) !=
+    if (vkCreateSemaphore(m_device, &semaphoreInfo, nullptr, &semaphore) !=
         VK_SUCCESS) {
       showError("Error creating the render-complete semaphore");
       return false;
@@ -481,7 +1198,8 @@ bool Application::createSwapchain(uint32_t width, uint32_t height) {
       .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
       .imageType = VK_IMAGE_TYPE_2D,
       .format = depthFormat,
-      .extent{.width = swapchainWidth, .height = swapchainHeight, .depth = 1},
+      .extent{
+          .width = m_swapchainWidth, .height = m_swapchainHeight, .depth = 1},
       .mipLevels = 1,
       .arrayLayers = 1,
       .samples = VK_SAMPLE_COUNT_1_BIT,
@@ -495,8 +1213,9 @@ bool Application::createSwapchain(uint32_t width, uint32_t height) {
       .flags = VMA_ALLOCATION_CREATE_DEDICATED_MEMORY_BIT,
       .usage = VMA_MEMORY_USAGE_AUTO,
   };
-  if (vmaCreateImage(vmaAllocator, &depthCreateInfo, &allocInfo, &depthImage,
-                     &depthImageAllocation, nullptr) != VK_SUCCESS) {
+  if (vmaCreateImage(m_vmaAllocator, &depthCreateInfo, &allocInfo,
+                     &m_depthImage, &m_depthImageAllocation,
+                     nullptr) != VK_SUCCESS) {
     showError("Error allocating depth image");
     return false;
   }
@@ -504,15 +1223,15 @@ bool Application::createSwapchain(uint32_t width, uint32_t height) {
   // Create depth image view
   VkImageViewCreateInfo depthImgViewInfo{
       .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
-      .image = depthImage,
+      .image = m_depthImage,
       .viewType = VK_IMAGE_VIEW_TYPE_2D,
       .format = depthFormat,
       .subresourceRange{.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT,
                         .levelCount = 1,
                         .layerCount = 1},
   };
-  if (vkCreateImageView(device, &depthImgViewInfo, nullptr, &depthImageView) !=
-      VK_SUCCESS) {
+  if (vkCreateImageView(m_device, &depthImgViewInfo, nullptr,
+                        &m_depthImageView) != VK_SUCCESS) {
     showError("Error creating depth image view");
     return false;
   }
@@ -522,39 +1241,39 @@ bool Application::createSwapchain(uint32_t width, uint32_t height) {
 
 void Application::destroySwapchain() {
   // Destroy Image Views
-  for (VkImageView swapchainImgView : swapchainImageViews) {
-    vkDestroyImageView(device, swapchainImgView, nullptr);
+  for (VkImageView swapchainImgView : m_swapchainImageViews) {
+    vkDestroyImageView(m_device, swapchainImgView, nullptr);
   }
-  swapchainImageViews.clear();
+  m_swapchainImageViews.clear();
 
   // Destroy semaphores
-  for (VkSemaphore &semaphore : renderCompleteSemaphores) {
-    vkDestroySemaphore(device, semaphore, nullptr);
+  for (VkSemaphore &semaphore : m_renderCompleteSemaphores) {
+    vkDestroySemaphore(m_device, semaphore, nullptr);
   }
-  renderCompleteSemaphores.clear();
+  m_renderCompleteSemaphores.clear();
 
   // Destroy swapchain
-  if (swapchain) {
-    vkDestroySwapchainKHR(device, swapchain, nullptr);
-    swapchain = nullptr;
+  if (m_swapchain) {
+    vkDestroySwapchainKHR(m_device, m_swapchain, nullptr);
+    m_swapchain = nullptr;
   }
 
   // Destroy depth Image View
-  if (depthImageView) {
-    vkDestroyImageView(device, depthImageView, nullptr);
-    vmaDestroyImage(vmaAllocator, depthImage, depthImageAllocation);
-    depthImageView = nullptr;
+  if (m_depthImageView) {
+    vkDestroyImageView(m_device, m_depthImageView, nullptr);
+    vmaDestroyImage(m_vmaAllocator, m_depthImage, m_depthImageAllocation);
+    m_depthImageView = nullptr;
   }
 }
 
 bool Application::createShaders() {
   // Create shader modules that graphics pipeline needs
-  if (vertShader = createShaderModule("shader.vert", shaderc_vertex_shader);
-      !vertShader) {
+  if (m_vertShader = createShaderModule("shader.vert", shaderc_vertex_shader);
+      !m_vertShader) {
     return false;
   }
-  if (fragShader = createShaderModule("shader.frag", shaderc_fragment_shader);
-      !fragShader) {
+  if (m_fragShader = createShaderModule("shader.frag", shaderc_fragment_shader);
+      !m_fragShader) {
     return false;
   }
   return true;
@@ -597,8 +1316,8 @@ VkShaderModule Application::createShaderModule(const std::string &fileName,
   };
 
   VkShaderModule shaderModule = nullptr;
-  if (vkCreateShaderModule(device, &moduleCreateInfo, nullptr, &shaderModule) !=
-      VK_SUCCESS) {
+  if (vkCreateShaderModule(m_device, &moduleCreateInfo, nullptr,
+                           &shaderModule) != VK_SUCCESS) {
     showError("Error creating shader module");
     return nullptr;
   }
@@ -606,16 +1325,92 @@ VkShaderModule Application::createShaderModule(const std::string &fileName,
   return shaderModule;
 }
 
+bool Application::createDescriptorSets() {
+  std::array<VkDescriptorPoolSize, 1> poolSizes{VkDescriptorPoolSize{
+      .type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+      .descriptorCount = MaxTextures,
+  }};
+
+  VkDescriptorPoolCreateInfo poolInfo{
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
+      .flags = VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT,
+      .maxSets = 1,
+      .poolSizeCount = poolSizes.size(),
+      .pPoolSizes = poolSizes.data(),
+  };
+  if (vkCreateDescriptorPool(m_device, &poolInfo, nullptr, &m_descPool) !=
+      VK_SUCCESS) {
+    showError("Unable to create descriptor pool");
+    return false;
+  }
+
+  // Global descriptor set
+  std::array<VkDescriptorSetLayoutBinding, 1> bindings{
+      VkDescriptorSetLayoutBinding{
+          .binding = 0,
+          .descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+          .descriptorCount = MaxTextures,
+          .stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT,
+      }};
+  std::array<VkDescriptorBindingFlags, 1> flags;
+  flags[0] = VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT |
+             VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT;
+
+  VkDescriptorSetLayoutBindingFlagsCreateInfo flagsInfo{
+      .sType =
+          VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_BINDING_FLAGS_CREATE_INFO,
+      .bindingCount = flags.size(),
+      .pBindingFlags = flags.data(),
+  };
+
+  VkDescriptorSetLayoutCreateInfo layoutInfo{
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+      .pNext = &flagsInfo,
+      .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT,
+      .bindingCount = bindings.size(),
+      .pBindings = bindings.data(),
+  };
+  if (vkCreateDescriptorSetLayout(m_device, &layoutInfo, nullptr,
+                                  &m_globalDSLayout) != VK_SUCCESS) {
+    showError("Unable to create descriptor set layout");
+    return false;
+  }
+
+  // Create actual descriptor sets
+  VkDescriptorSetAllocateInfo descSetAllocInfo{
+      .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+      .descriptorPool = m_descPool,
+      .descriptorSetCount = 1,
+      .pSetLayouts = &m_globalDSLayout,
+  };
+  if (vkAllocateDescriptorSets(m_device, &descSetAllocInfo, &m_globalDescSet) !=
+      VK_SUCCESS) {
+    showError("Unable to allocate descriptor set");
+    return false;
+  }
+
+  return true;
+}
+
 VkPipeline Application::createGraphicsPipeline() {
+  VkPushConstantRange pushConstRange{
+      .stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+      .offset = 0,
+      .size = sizeof(FrameConstants),
+  };
+  std::array<VkDescriptorSetLayout, 1> dsLayouts{m_globalDSLayout};
+
   // Define pipeline layout
   VkPipelineLayoutCreateInfo pipelineLayoutInfo{
       .sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO,
-      .setLayoutCount = 0,
-      .pushConstantRangeCount = 0,
+      .setLayoutCount = dsLayouts.size(),
+      .pSetLayouts = dsLayouts.data(),
+      .pushConstantRangeCount = 1,
+      .pPushConstantRanges = &pushConstRange,
   };
   // Create pipeline layout
-  if (vkCreatePipelineLayout(device, &pipelineLayoutInfo, nullptr,
-                             &pipelineLayout) != VK_SUCCESS) {
+  if (vkCreatePipelineLayout(m_device, &pipelineLayoutInfo, nullptr,
+                             &m_pipelineLayout) != VK_SUCCESS) {
     showError("Unable to create the pipeline layout");
     return nullptr;
   }
@@ -626,13 +1421,13 @@ VkPipeline Application::createGraphicsPipeline() {
       {
           .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
           .stage = VK_SHADER_STAGE_VERTEX_BIT,
-          .module = vertShader,
+          .module = m_vertShader,
           .pName = entryPoint,
       },
       {
           .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
           .stage = VK_SHADER_STAGE_FRAGMENT_BIT,
-          .module = fragShader,
+          .module = m_fragShader,
           .pName = entryPoint,
       }};
 
@@ -723,15 +1518,15 @@ VkPipeline Application::createGraphicsPipeline() {
       .pDepthStencilState = &depthStencilInfo,
       .pColorBlendState = &blendInfo,
       .pDynamicState = &dynamicStateInfo,
-      .layout = pipelineLayout,
+      .layout = m_pipelineLayout,
       .renderPass = VK_NULL_HANDLE,
   };
-  if (vkCreateGraphicsPipelines(device, nullptr, 1, &pipelineInfo, nullptr,
-                                &pipeline) != VK_SUCCESS) {
+  if (vkCreateGraphicsPipelines(m_device, nullptr, 1, &pipelineInfo, nullptr,
+                                &m_pipeline) != VK_SUCCESS) {
     showError("Error creating the pipeline");
     return nullptr;
   }
-  return pipeline;
+  return m_pipeline;
 }
 
 bool Application::createSyncResources() {
@@ -745,18 +1540,18 @@ bool Application::createSyncResources() {
       .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
       .pNext = &semaphoreTypeInfo,
   };
-  if (vkCreateSemaphore(device, &semaphoreInfo, nullptr, &timelineSemaphore) !=
-      VK_SUCCESS) {
+  if (vkCreateSemaphore(m_device, &semaphoreInfo, nullptr,
+                        &m_timelineSemaphore) != VK_SUCCESS) {
     showError("Unable to create timeline semaphore");
     return false;
   }
 
   // Per-frame image-acquire semaphores
-  for (FrameResources &res : frameResources) {
+  for (FrameResources &res : m_frameResources) {
     // Create binary semaphores
     VkSemaphoreCreateInfo semaphoreInfo{
         .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO};
-    if (vkCreateSemaphore(device, &semaphoreInfo, nullptr,
+    if (vkCreateSemaphore(m_device, &semaphoreInfo, nullptr,
                           &res.imageAcquiredSemaphore) != VK_SUCCESS) {
       showError("Error creating per-frame image-acquire semaphore");
       return false;
@@ -767,13 +1562,25 @@ bool Application::createSyncResources() {
 }
 
 bool Application::createCommandBuffers() {
-  for (FrameResources &res : frameResources) {
+  // Create command pool for single use command
+  VkCommandPoolCreateInfo poolInfo{
+      .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+      .flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT,
+      .queueFamilyIndex = m_gfxQueueFamIdx,
+  };
+  if (vkCreateCommandPool(m_device, &poolInfo, nullptr, &m_commandPool) !=
+      VK_SUCCESS) {
+    showError("Unable to create command buffer pool");
+    return false;
+  }
+
+  for (FrameResources &res : m_frameResources) {
     // Create command pool for each frame
     VkCommandPoolCreateInfo poolInfo{
         .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
-        .queueFamilyIndex = gfxQueueFamIdx,
+        .queueFamilyIndex = m_gfxQueueFamIdx,
     };
-    if (vkCreateCommandPool(device, &poolInfo, nullptr, &res.commandPool) !=
+    if (vkCreateCommandPool(m_device, &poolInfo, nullptr, &res.commandPool) !=
         VK_SUCCESS) {
       showError("Unable to create command buffer pool");
       return false;
@@ -786,7 +1593,7 @@ bool Application::createCommandBuffers() {
         .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
         .commandBufferCount = 1,
     };
-    if (vkAllocateCommandBuffers(device, &cmdAllocInfo, &res.commandBuffer) !=
+    if (vkAllocateCommandBuffers(m_device, &cmdAllocInfo, &res.commandBuffer) !=
         VK_SUCCESS) {
       showError("Unable to allocate command buffer");
       return false;
@@ -795,48 +1602,147 @@ bool Application::createCommandBuffers() {
   return true;
 }
 
-void Application::render() {
-  // First check if swapchain is valid
-  if (requireSwapchainRecreate) {
-    vkDeviceWaitIdle(device);
-    destroySwapchain();
-    createSwapchain(width, height);
-    requireSwapchainRecreate = false;
+bool Application::createIndirectDrawBuffers() {
+  for (auto &res : m_frameResources) {
+    // Indirect drawing buffer
+    const size_t indirectBuffByteSize =
+        m_nodeWorld.maxNodes() * sizeof(VkDrawIndexedIndirectCommand);
+    res.indirectDrawBuffer =
+        createBuffer(VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT, indirectBuffByteSize,
+                     true, VMA_MEMORY_USAGE_AUTO);
+
+    // Map indirect draw buffer
+    void *indBuffPtr = nullptr;
+    if (vmaMapMemory(m_vmaAllocator, res.indirectDrawBuffer.allocation,
+                     &indBuffPtr) != VK_SUCCESS) {
+      showError("Unable to map indirect draw buffer");
+      return false;
+    }
+    res.indirectDrawPtr =
+        reinterpret_cast<VkDrawIndexedIndirectCommand *>(indBuffPtr);
+
+    // Render item buffer (per-draw data)
+    const size_t renderItemByteSize =
+        m_nodeWorld.maxNodes() * sizeof(RenderItem);
+    res.renderItemBuffer =
+        createBuffer(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                         VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                     renderItemByteSize, true, VMA_MEMORY_USAGE_AUTO);
+
+    // Map indirect draw buffer
+    void *riBuffPtr = nullptr;
+    if (vmaMapMemory(m_vmaAllocator, res.renderItemBuffer.allocation,
+                     &riBuffPtr) != VK_SUCCESS) {
+      showError("Unable to map render item buffer");
+      return false;
+    }
+    res.renderItemPtr = reinterpret_cast<RenderItem *>(riBuffPtr);
   }
 
-  const uint32_t frameResIndex = frameIndex++ % MaxFramesInFlight;
-  const uint64_t signalValue = nextSignalValue++;
+  return true;
+}
+
+void Application::render() {
+  // First check if swapchain is valid
+  if (m_requireSwapchainRecreate) {
+    vkDeviceWaitIdle(m_device);
+    destroySwapchain();
+    createSwapchain(m_width, m_height);
+    m_requireSwapchainRecreate = false;
+  }
+
+  const uint32_t frameResIndex = m_frameIndex++ % MaxFramesInFlight;
+  const uint64_t signalValue = m_nextSignalValue++;
   const uint64_t waitValue = signalValue - MaxFramesInFlight;
 
   VkSemaphoreWaitInfo waitInfo{
       .sType = VK_STRUCTURE_TYPE_SEMAPHORE_WAIT_INFO,
       .semaphoreCount = 1,
-      .pSemaphores = &timelineSemaphore,
+      .pSemaphores = &m_timelineSemaphore,
       .pValues = &waitValue,
   };
-  vkWaitSemaphores(device, &waitInfo, UINT64_MAX);
+  vkWaitSemaphores(m_device, &waitInfo, UINT64_MAX);
 
   // Record commands
-  FrameResources &res = frameResources[frameResIndex];
-  vkResetCommandPool(device, res.commandPool, 0);
+  FrameResources &res = m_frameResources[frameResIndex];
+  vkResetCommandPool(m_device, res.commandPool, 0);
 
   // Get resources for this frame
   VkSemaphore imageAcquireSemaphore =
-      frameResources[frameResIndex].imageAcquiredSemaphore;
+      m_frameResources[frameResIndex].imageAcquiredSemaphore;
 
   uint32_t imageIndex = 0;
   VkResult acquireResult =
-      vkAcquireNextImageKHR(device, swapchain, UINT64_MAX,
+      vkAcquireNextImageKHR(m_device, m_swapchain, UINT64_MAX,
                             imageAcquireSemaphore, VK_NULL_HANDLE, &imageIndex);
 
   // Handle resize and out-of-date images, may need swapchain recreate
   if (acquireResult == VK_ERROR_OUT_OF_DATE_KHR) {
     // The image cannot be used, we cannot render this frame
-    requireSwapchainRecreate = true;
+    m_requireSwapchainRecreate = true;
     return;
   } else if (acquireResult == VK_SUBOPTIMAL_KHR) {
     // We can render this frame, recreate next frame
-    requireSwapchainRecreate = true;
+    m_requireSwapchainRecreate = true;
+  }
+
+  // Traverse entire scene and record MDI (Multi-Draw Indirect) draw commands
+  glm::vec3 camPosition =
+      glm::vec3(cosf(m_camYaw) * cosf(m_camPitch), sinf(m_camPitch),
+                sinf(m_camYaw) * cosf(m_camPitch)) *
+      m_camDistance;
+
+  const float aspectRatio = m_width / static_cast<float>(m_height);
+  glm::mat4 matView =
+      glm::lookAtRH(camPosition, glm::vec3(0, 0, 0), glm::vec3(0, 1, 0));
+  glm::mat4 matProj =
+      glm::perspectiveRH(glm::radians(75.0f), aspectRatio, 0.01f, 1000.0f);
+  glm::mat4 matViewProj = matProj * matView;
+
+  // Push root nodes to render stack
+  m_nodeRenderStack.clear();
+  uint32_t nodeId = m_rootNodeId;
+  while (nodeId) {
+    Node &node = m_nodeWorld.getNode(nodeId);
+    m_nodeRenderStack.push_back({&node, glm::mat4(1.0f)});
+    nodeId = node.nextSiblingId;
+  }
+
+  uint32_t drawIndex = 0;
+  while (!m_nodeRenderStack.empty()) {
+    auto [node, parentTransform] = m_nodeRenderStack.back();
+    m_nodeRenderStack.pop_back();
+    glm::mat4 matWorld = parentTransform * node->getTransform();
+
+    // Draw associated mesh
+    if (node->meshId) {
+      Mesh &mesh = m_meshes[node->meshId - 1];
+      for (SubMesh &subMesh : mesh.subMeshes) {
+        // Indirect draw command
+        res.indirectDrawPtr[drawIndex] = VkDrawIndexedIndirectCommand{
+            .indexCount = static_cast<uint32_t>(subMesh.indexCount),
+            .instanceCount = 1,
+            .firstIndex = static_cast<uint32_t>(subMesh.indexStart),
+            .vertexOffset = static_cast<int32_t>(subMesh.vertexStart),
+            .firstInstance = drawIndex,
+        };
+        // Per render-item data
+        res.renderItemPtr[drawIndex] = RenderItem{
+            .wvp = matViewProj * matWorld,
+            .worldMatrix = matWorld,
+            .materialIndex = subMesh.materialId - 1,
+        };
+        drawIndex++;
+      }
+    }
+
+    // Child nodes for processing
+    uint32_t childNodeId = node->firstChildId;
+    while (childNodeId) {
+      Node &child = m_nodeWorld.getNode(childNodeId);
+      m_nodeRenderStack.push_back({&child, matWorld});
+      childNodeId = child.nextSiblingId;
+    }
   }
 
   // Begin recording commands
@@ -855,7 +1761,7 @@ void Application::render() {
        .dstAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
        .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
        .newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-       .image = swapchainImages[imageIndex],
+       .image = m_swapchainImages[imageIndex],
        .subresourceRange{
            .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
            .baseMipLevel = 0,
@@ -871,7 +1777,7 @@ void Application::render() {
        .dstAccessMask = VK_ACCESS_2_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT,
        .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
        .newLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
-       .image = depthImage,
+       .image = m_depthImage,
        .subresourceRange{
            .aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT,
            .baseMipLevel = 0,
@@ -889,7 +1795,7 @@ void Application::render() {
   // Setup attachments (color and depth) and begin rendering (dynamic)
   VkRenderingAttachmentInfo colorAttachInfo{
       .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-      .imageView = swapchainImageViews[imageIndex],
+      .imageView = m_swapchainImageViews[imageIndex],
       .imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
       .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,   // Clear the image
       .storeOp = VK_ATTACHMENT_STORE_OP_STORE, // Keep data for presentation
@@ -897,7 +1803,7 @@ void Application::render() {
   };
   VkRenderingAttachmentInfo depthAttachInfo{
       .sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO,
-      .imageView = depthImageView,
+      .imageView = m_depthImageView,
       .imageLayout = VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL,
       .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR,       // Clear the depth data
       .storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE, // Don't care after rendering
@@ -905,13 +1811,32 @@ void Application::render() {
   };
   VkRenderingInfo renderingInfo{
       .sType = VK_STRUCTURE_TYPE_RENDERING_INFO,
-      .renderArea{.offset{.x = 0, .y = 0},
-                  .extent{.width = swapchainWidth, .height = swapchainHeight}},
+      .renderArea{
+          .offset{.x = 0, .y = 0},
+          .extent{.width = m_swapchainWidth, .height = m_swapchainHeight}},
       .layerCount = 1,
       .colorAttachmentCount = 1,
       .pColorAttachments = &colorAttachInfo,
       .pDepthAttachment = &depthAttachInfo,
   };
+
+  // Setup frame data
+  vkCmdBindDescriptorSets(res.commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
+                          m_pipelineLayout, 0, 1, &m_globalDescSet, 0, nullptr);
+
+  FrameConstants frameConsts;
+  GPUBuffer &vertBuffer = m_buffers[m_vertexBufferId - 1];
+  GPUBuffer &materialBuffer = m_buffers[m_matBufferId - 1];
+  frameConsts.vertexBufferAddress = vertBuffer.deviceAddress;
+  frameConsts.materialBufferAddress = materialBuffer.deviceAddress;
+  frameConsts.renderItemsAddress = res.renderItemBuffer.deviceAddress;
+  vkCmdPushConstants(res.commandBuffer, m_pipelineLayout,
+                     VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
+                     0, sizeof(FrameConstants), &frameConsts);
+
+  GPUBuffer &idxBuffer = m_buffers[m_indexBufferId - 1];
+  vkCmdBindIndexBuffer(res.commandBuffer, idxBuffer.vkBuffer, 0,
+                       VK_INDEX_TYPE_UINT32);
 
   // Begin dynamic rendering
   vkCmdBeginRendering(res.commandBuffer, &renderingInfo);
@@ -919,22 +1844,26 @@ void Application::render() {
     // Set viewport and scissor state
     VkViewport viewport{
         .x = 0,
-        .y = 0,
-        .width = static_cast<float>(swapchainWidth),
-        .height = static_cast<float>(swapchainHeight),
+        .y = static_cast<float>(m_swapchainHeight),
+        .width = static_cast<float>(m_swapchainWidth),
+        .height = -static_cast<float>(m_swapchainHeight),
+        .minDepth = 0,
+        .maxDepth = 1,
     };
     vkCmdSetViewport(res.commandBuffer, 0, 1, &viewport);
 
     VkRect2D scissor{
         .offset{.x = 0, .y = 0},
-        .extent{.width = swapchainWidth, .height = swapchainHeight},
+        .extent{.width = m_swapchainWidth, .height = m_swapchainHeight},
     };
     vkCmdSetScissor(res.commandBuffer, 0, 1, &scissor);
 
-    // Draw triangle
+    // Draw
     vkCmdBindPipeline(res.commandBuffer, VK_PIPELINE_BIND_POINT_GRAPHICS,
-                      pipeline);
-    vkCmdDraw(res.commandBuffer, 3, 1, 0, 0);
+                      m_pipeline);
+    vkCmdDrawIndexedIndirect(res.commandBuffer, res.indirectDrawBuffer.vkBuffer,
+                             0, drawIndex,
+                             sizeof(VkDrawIndexedIndirectCommand));
   }
   // End dynamic rendering
   vkCmdEndRendering(res.commandBuffer);
@@ -949,7 +1878,7 @@ void Application::render() {
       .dstAccessMask = 0,
       .oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
       .newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-      .image = swapchainImages[imageIndex],
+      .image = m_swapchainImages[imageIndex],
       .subresourceRange{
           .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
           .baseMipLevel = 0,
@@ -980,13 +1909,13 @@ void Application::render() {
       {
           // Render work completion signal
           .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
-          .semaphore = renderCompleteSemaphores[imageIndex],
+          .semaphore = m_renderCompleteSemaphores[imageIndex],
           .stageMask = VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
       },
       {
           // Entire frame is completed (timeline)
           .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO,
-          .semaphore = timelineSemaphore,
+          .semaphore = m_timelineSemaphore,
           .value = signalValue,
           .stageMask = VK_PIPELINE_STAGE_2_ALL_GRAPHICS_BIT,
       }};
@@ -1006,19 +1935,179 @@ void Application::render() {
           static_cast<uint32_t>(semaphoreSignals.size()),
       .pSignalSemaphoreInfos = semaphoreSignals.data(),
   };
-  vkQueueSubmit2(gfxQueue, 1, &submitInfo, VK_NULL_HANDLE);
+  vkQueueSubmit2(m_gfxQueue, 1, &submitInfo, VK_NULL_HANDLE);
 
   // Present image
   VkPresentInfoKHR presentInfo{
       .sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR,
       .waitSemaphoreCount = 1,
       .pWaitSemaphores =
-          &renderCompleteSemaphores[imageIndex], // Render work completed
-                                                 // semaphore
+          &m_renderCompleteSemaphores[imageIndex], // Render work completed
+                                                   // semaphore
       .swapchainCount = 1,
-      .pSwapchains = &swapchain,
+      .pSwapchains = &m_swapchain,
       .pImageIndices = &imageIndex,
       .pResults = nullptr,
   };
-  vkQueuePresentKHR(gfxQueue, &presentInfo);
+  vkQueuePresentKHR(m_gfxQueue, &presentInfo);
+}
+
+std::pair<uint32_t, GPUBuffer>
+Application::createImage(VkCommandBuffer commandBuffer,
+                         unsigned char *imageData, uint32_t width,
+                         uint32_t height, int channels) {
+  // Create vk image and allocation
+  VkFormat imageFormat = VK_FORMAT_R8G8B8A8_SRGB;
+  VkImageCreateInfo imageInfo{
+      .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+      .imageType = VK_IMAGE_TYPE_2D,
+      .format = imageFormat,
+      .extent{.width = width, .height = height, .depth = 1},
+      .mipLevels = 1,
+      .arrayLayers = 1,
+      .samples = VK_SAMPLE_COUNT_1_BIT,
+      .tiling = VK_IMAGE_TILING_OPTIMAL,
+      .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+      .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+  };
+  VmaAllocationCreateInfo allocInfo{.usage = VMA_MEMORY_USAGE_AUTO};
+  GPUImage gpuImage;
+  if (vmaCreateImage(m_vmaAllocator, &imageInfo, &allocInfo, &gpuImage.image,
+                     &gpuImage.allocation, nullptr) != VK_SUCCESS) {
+    showError("Error creating image");
+    return {0, GPUBuffer{}};
+  }
+
+  // Create image view
+  VkImageViewCreateInfo imgViewInfo{
+      .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+      .image = gpuImage.image,
+      .viewType = VK_IMAGE_VIEW_TYPE_2D,
+      .format = imageFormat,
+      .subresourceRange{
+          .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+          .levelCount = 1,
+          .layerCount = 1,
+      },
+  };
+  if (vkCreateImageView(m_device, &imgViewInfo, nullptr, &gpuImage.imageView) !=
+      VK_SUCCESS) {
+    showError("Error creating image view");
+    return {0, GPUBuffer{}};
+  }
+
+  // Transition image to transfer-DST
+  VkImageMemoryBarrier2 transferBarrier{
+      .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_NONE,
+      .srcAccessMask = VK_ACCESS_2_NONE,
+      .dstStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+      .dstAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+      .oldLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+      .newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+      .image = gpuImage.image,
+      .subresourceRange{
+          .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+          .baseMipLevel = 0,
+          .levelCount = 1,
+          .baseArrayLayer = 0,
+          .layerCount = 1,
+      },
+  };
+  VkDependencyInfo transferDepInfo{
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .imageMemoryBarrierCount = 1,
+      .pImageMemoryBarriers = &transferBarrier,
+  };
+  vkCmdPipelineBarrier2(commandBuffer, &transferDepInfo);
+
+  // Create staging buffer and issue record copy operation
+  const size_t byteSize = width * height * channels;
+  GPUBuffer stageBuff = createBuffer(VK_BUFFER_USAGE_TRANSFER_SRC_BIT, byteSize,
+                                     true, VMA_MEMORY_USAGE_AUTO_PREFER_HOST);
+  mapCopyBufferData(stageBuff, 0, imageData, byteSize);
+
+  VkBufferImageCopy buffImgCopy{
+      .imageSubresource = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+                           .mipLevel = 0,
+                           .baseArrayLayer = 0,
+                           .layerCount = 1},
+      .imageExtent = {.width = width, .height = height, .depth = 1},
+  };
+  vkCmdCopyBufferToImage(commandBuffer, stageBuff.vkBuffer, gpuImage.image,
+                         VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &buffImgCopy);
+
+  // Transition image for shader read/sampling
+  VkImageMemoryBarrier2 shaderReadBarrier{
+      .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
+      .srcStageMask = VK_PIPELINE_STAGE_2_COPY_BIT,
+      .srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT,
+      .dstStageMask = VK_PIPELINE_STAGE_2_FRAGMENT_SHADER_BIT,
+      .dstAccessMask = VK_ACCESS_2_SHADER_READ_BIT,
+      .oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+      .newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+      .image = gpuImage.image,
+      .subresourceRange{
+          .aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
+          .baseMipLevel = 0,
+          .levelCount = 1,
+          .baseArrayLayer = 0,
+          .layerCount = 1,
+      },
+  };
+  VkDependencyInfo shaderReadDepInfo{
+      .sType = VK_STRUCTURE_TYPE_DEPENDENCY_INFO,
+      .imageMemoryBarrierCount = 1,
+      .pImageMemoryBarriers = &shaderReadBarrier,
+  };
+  vkCmdPipelineBarrier2(commandBuffer, &shaderReadDepInfo);
+
+  m_images.push_back(gpuImage);
+  const uint32_t imageId = m_images.size();
+  return {imageId, stageBuff};
+}
+
+GPUBuffer Application::createBuffer(VkBufferUsageFlags usage, size_t byteSize,
+                                    bool mappable, VmaMemoryUsage memoryUsage) {
+  // Create buffer and vma allocation
+  VkBufferCreateInfo buffInfo{
+      .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+      .size = byteSize,
+      .usage = usage,
+      .sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+  };
+  VmaAllocationCreateInfo allocInfo{
+      .flags = mappable ? VMA_ALLOCATION_CREATE_HOST_ACCESS_SEQUENTIAL_WRITE_BIT
+                        : 0u,
+      .usage = memoryUsage,
+  };
+  GPUBuffer gpuBuff;
+  if (vmaCreateBuffer(m_vmaAllocator, &buffInfo, &allocInfo, &gpuBuff.vkBuffer,
+                      &gpuBuff.allocation, nullptr) != VK_SUCCESS) {
+    return GPUBuffer{};
+  }
+
+  // Buffer Device Address (BDA) send device pointer
+  if (usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) {
+    VkBufferDeviceAddressInfo vertBdaInfo{
+        .sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO,
+        .buffer = gpuBuff.vkBuffer,
+    };
+    gpuBuff.deviceAddress = vkGetBufferDeviceAddress(m_device, &vertBdaInfo);
+  }
+
+  return gpuBuff;
+}
+
+void Application::mapCopyBufferData(const GPUBuffer &buffer,
+                                    size_t bufferOffset, void *data,
+                                    size_t byteSize) {
+  // Map and write buffer data
+  void *buffPtr = nullptr;
+  if (vmaMapMemory(m_vmaAllocator, buffer.allocation, &buffPtr) != VK_SUCCESS) {
+    showError("Unable to map buffer memory");
+    return;
+  }
+  std::memcpy(static_cast<char *>(buffPtr) + bufferOffset, data, byteSize);
+  vmaUnmapMemory(m_vmaAllocator, buffer.allocation);
 }
