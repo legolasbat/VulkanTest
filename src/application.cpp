@@ -287,6 +287,18 @@ void Application::loadGltf(const std::string &filepath) {
       m_lastRootNodeId = nodeId;
     }
   }
+  // If there is no camera, create one
+  if (!m_cameraNodeId) {
+    auto [node, nodeId] = m_nodeWorld.createNode();
+    // Set camera orientation
+    m_camera.fovY = glm::radians(m_camera.fovY);
+    m_camera.yaw = atan2(-m_camera.forward.x, -m_camera.forward.z);
+    m_camera.pitch = asinf(m_camera.forward.y);
+
+    m_nodeWorld.getNode(m_lastRootNodeId).nextSiblingId = nodeId;
+    m_lastRootNodeId = nodeId;
+    m_cameraNodeId = nodeId;
+  }
 
   tg3_model_free(&model);
   std::print("GLTF Loading Successful\n\n");
@@ -600,8 +612,21 @@ uint32_t Application::importNode(NodeWorld &nodeWorld, const tg3_model &model,
     node.setScale(scale);
   }
 
-  if (tg3Node.mesh != -1) {
+  if (tg3Node.mesh != -1) { // Mesh
     node.meshId = meshIds[tg3Node.mesh];
+  } else if (tg3Node.camera != -1) { // Camera
+    const tg3_camera &tg3Camera = model.cameras[tg3Node.camera];
+    m_camera.fovY = tg3Camera.perspective.yfov;
+    m_camera.nearPlane = tg3Camera.perspective.znear;
+    m_camera.farPlane = tg3Camera.perspective.zfar;
+    m_cameraNodeId = nodeId;
+
+    // Initialize camera orientation
+    m_camera.forward = node.getRotation() * glm::vec3(0, 0, -1);
+    m_camera.right = node.getRotation() * glm::vec3(1, 0, 0);
+    m_camera.up = glm::cross(m_camera.right, m_camera.forward);
+    m_camera.yaw = atan2(-m_camera.forward.x, -m_camera.forward.z);
+    m_camera.pitch = asinf(m_camera.forward.y);
   }
 
   if (prevSiblingId) {
@@ -745,6 +770,8 @@ void Application::shutdown() {
 }
 
 void Application::run() {
+  updateProjectionMatrix();
+
   m_running = true;
 
   const bool *keys = SDL_GetKeyboardState(nullptr);
@@ -764,36 +791,88 @@ void Application::run() {
       } else if (event.type == SDL_EVENT_WINDOW_RESIZED) {
         m_width = event.window.data1;
         m_height = event.window.data2;
+        updateProjectionMatrix();
+      } else if (event.type == SDL_EVENT_MOUSE_MOTION) {
+        m_camera.yaw += glm::radians(-event.motion.xrel * m_mouseSensitivity);
+        m_camera.pitch += glm::radians(-event.motion.yrel * m_mouseSensitivity);
+        m_camera.pitch =
+            glm::clamp(m_camera.pitch, -glm::half_pi<float>() + 0.01f,
+                       glm::half_pi<float>() - 0.01f);
+      } else if (event.type == SDL_EVENT_KEY_UP) {
+        if (event.key.scancode == SDL_SCANCODE_GRAVE) {
+          m_flyMode = !m_flyMode;
+        } else if (event.key.scancode == SDL_SCANCODE_F11) {
+          SDL_SetWindowFullscreen(
+              m_window, (SDL_GetWindowFlags(m_window) & SDL_WINDOW_FULLSCREEN)
+                            ? false
+                            : true);
+        }
       }
     }
 
     // Handle basic cam movement
-    constexpr float speed = 1.0f;
+    constexpr float speed = 3.0f;
     constexpr float epsilon = 0.01f;
     constexpr float pitchLimit = glm::half_pi<float>() - epsilon;
 
-    if (keys[SDL_SCANCODE_A]) {
-      m_camYaw += speed * deltaTime;
-    }
-    if (keys[SDL_SCANCODE_D]) {
-      m_camYaw -= speed * deltaTime;
-    }
-    if (keys[SDL_SCANCODE_W]) {
-      m_camDistance -= speed * deltaTime;
-      m_camDistance = std::max(m_camDistance, epsilon);
-    }
-    if (keys[SDL_SCANCODE_S]) {
-      m_camDistance += speed * deltaTime;
-    }
-    if (keys[SDL_SCANCODE_UP]) {
-      m_camPitch += speed * deltaTime;
-      m_camPitch = std::clamp(m_camPitch, -pitchLimit, pitchLimit);
-    }
-    if (keys[SDL_SCANCODE_DOWN]) {
-      m_camPitch -= speed * deltaTime;
-      m_camPitch = std::clamp(m_camPitch, -pitchLimit, pitchLimit);
+    if (m_camera.type == CameraType::orbit) {
+      if (keys[SDL_SCANCODE_A]) {
+        m_camera.yaw += speed * deltaTime;
+      }
+      if (keys[SDL_SCANCODE_D]) {
+        m_camera.yaw -= speed * deltaTime;
+      }
+      if (keys[SDL_SCANCODE_W]) {
+        m_camera.distance -= speed * deltaTime;
+        m_camera.distance = std::max(m_camera.distance, epsilon);
+      }
+      if (keys[SDL_SCANCODE_S]) {
+        m_camera.distance += speed * deltaTime;
+      }
+      if (keys[SDL_SCANCODE_UP]) {
+        m_camera.pitch += speed * deltaTime;
+        m_camera.pitch = std::clamp(m_camera.pitch, -pitchLimit, pitchLimit);
+      }
+      if (keys[SDL_SCANCODE_DOWN]) {
+        m_camera.pitch -= speed * deltaTime;
+        m_camera.pitch = std::clamp(m_camera.pitch, -pitchLimit, pitchLimit);
+      }
+    } else if (m_camera.type == CameraType::firstPerson) {
+      assert(m_cameraNodeId > 0 && "No camera node");
+      Node &camNode = m_nodeWorld.getNode(m_cameraNodeId);
+      glm::vec3 translation = camNode.getTranslation();
+      glm::quat cameraQuat =
+          glm::quat(glm::vec3(m_camera.pitch, m_camera.yaw, 0.0f));
+      camNode.setRotation(cameraQuat);
+
+      // Update basis vectors
+      glm::mat3 rotMat = glm::mat3_cast(cameraQuat);
+      m_camera.right = rotMat[0];    // X basis vector
+      m_camera.up = rotMat[1];       // Y basis vector
+      m_camera.forward = -rotMat[2]; // Z basis vector
+
+      if (m_flyMode) {
+        m_forwardMoveDir = m_camera.forward;
+      } else {
+        m_forwardMoveDir = -glm::vec3(sin(m_camera.yaw), 0, cos(m_camera.yaw));
+      }
+
+      if (keys[SDL_SCANCODE_A]) {
+        translation -= m_camera.right * speed * deltaTime;
+      }
+      if (keys[SDL_SCANCODE_D]) {
+        translation += m_camera.right * speed * deltaTime;
+      }
+      if (keys[SDL_SCANCODE_W]) {
+        translation += m_forwardMoveDir * speed * deltaTime;
+      }
+      if (keys[SDL_SCANCODE_S]) {
+        translation -= m_forwardMoveDir * speed * deltaTime;
+      }
+      camNode.setTranslation(translation);
     }
 
+    updateViewMatrix();
     render();
   }
 }
@@ -1687,18 +1766,6 @@ void Application::render() {
   }
 
   // Traverse entire scene and record MDI (Multi-Draw Indirect) draw commands
-  glm::vec3 camPosition =
-      glm::vec3(cosf(m_camYaw) * cosf(m_camPitch), sinf(m_camPitch),
-                sinf(m_camYaw) * cosf(m_camPitch)) *
-      m_camDistance;
-
-  const float aspectRatio = m_width / static_cast<float>(m_height);
-  glm::mat4 matView =
-      glm::lookAtRH(camPosition, glm::vec3(0, 0, 0), glm::vec3(0, 1, 0));
-  glm::mat4 matProj =
-      glm::perspectiveRH(glm::radians(75.0f), aspectRatio, 0.01f, 1000.0f);
-  glm::mat4 matViewProj = matProj * matView;
-
   // Push root nodes to render stack
   m_nodeRenderStack.clear();
   uint32_t nodeId = m_rootNodeId;
@@ -1728,7 +1795,7 @@ void Application::render() {
         };
         // Per render-item data
         res.renderItemPtr[drawIndex] = RenderItem{
-            .wvp = matViewProj * matWorld,
+            .wvp = m_viewProjMatrix * matWorld,
             .worldMatrix = matWorld,
             .materialIndex = subMesh.materialId - 1,
         };
@@ -1950,6 +2017,38 @@ void Application::render() {
       .pResults = nullptr,
   };
   vkQueuePresentKHR(m_gfxQueue, &presentInfo);
+}
+
+void Application::updateProjectionMatrix() {
+  const float aspectRatio = m_width / static_cast<float>(m_height);
+  m_matProj = glm::perspectiveRH(m_camera.fovY, aspectRatio, m_camera.nearPlane,
+                                 m_camera.farPlane);
+}
+
+void Application::updateViewMatrix() {
+  // Camera and view matrix
+  Node &camNode = m_nodeWorld.getNode(m_cameraNodeId);
+  if (m_camera.type == CameraType::orbit) {
+    glm::vec3 camPosition =
+        glm::vec3(cosf(m_camera.yaw) * cosf(m_camera.pitch),
+                  sinf(m_camera.pitch),
+                  sinf(m_camera.yaw) * cosf(m_camera.pitch)) *
+        m_camera.distance;
+    glm::quat cameraQuat =
+        glm::quat(glm::vec3(m_camera.pitch, m_camera.yaw, 0.0f));
+    camNode.setTranslation(camPosition);
+    camNode.setRotation(cameraQuat);
+    m_matView =
+        glm::lookAtRH(camPosition, glm::vec3(0, 0, 0), glm::vec3(0, 1, 0));
+  } else if (m_camera.type == CameraType::firstPerson) {
+    glm::vec3 camPosition = camNode.getTranslation();
+    glm::quat cameraQuat = camNode.getRotation();
+
+    // View matrix is the inverse of the camera node's transformation matrix
+    m_matView = glm::mat4_cast(glm::conjugate(cameraQuat)) *
+                glm::translate(glm::mat4(1.0f), -camPosition);
+  }
+  m_viewProjMatrix = m_matProj * m_matView;
 }
 
 std::pair<uint32_t, GPUBuffer>

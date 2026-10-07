@@ -94,6 +94,21 @@ struct FrameResources {
   RenderItem *renderItemPtr = nullptr;
 };
 
+enum class CameraType { orbit, firstPerson };
+
+struct Camera {
+  CameraType type = CameraType::firstPerson;
+  float fovY = 65.0f;
+  float nearPlane = 0.01f;
+  float farPlane = 1000.0f;
+  glm::vec3 forward = glm::vec3(0, 0, -1);
+  glm::vec3 right = glm::vec3(1, 0, 0);
+  glm::vec3 up = glm::vec3(0, 1, 0);
+  float distance = 3;
+  float yaw = 0;
+  float pitch = 0;
+};
+
 class Application {
   constexpr static uint32_t VulkanVersion{VK_API_VERSION_1_4};
   constexpr static VkFormat swapchainFormat{VK_FORMAT_B8G8R8A8_SRGB};
@@ -175,9 +190,18 @@ class Application {
   VkDescriptorPool m_descPool = nullptr;
 
   // Camera
-  float m_camDistance = 3;
-  float m_camYaw = glm::half_pi<float>();
-  float m_camPitch = 0;
+  uint32_t m_cameraNodeId = 0;
+  Camera m_camera;
+  glm::vec3 m_forwardMoveDir;
+  bool m_flyMode = false;
+
+  // Mouse
+  float m_mouseSensitivity = 0.3f;
+
+  // View and Projection matrices
+  glm::mat4 m_matView;
+  glm::mat4 m_matProj;
+  glm::mat4 m_viewProjMatrix;
 
   void showError(const std::string &errorMessage) const;
 
@@ -202,6 +226,8 @@ class Application {
 
   // RENDER
   void render();
+  void updateProjectionMatrix();
+  void updateViewMatrix();
 
   // Transient Command Buffer
   VkCommandBuffer startTransientCommandBuffer();
