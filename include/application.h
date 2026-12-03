@@ -29,11 +29,16 @@ struct Vertex {
   glm::vec2 uv = glm::vec2(0.0f);
 };
 
+enum class ImageUsage { unknown, srgb, nonColor };
+
 struct Image {
-  int width;
-  int height;
-  int channels;
-  unsigned char *data;
+  int width = 0;
+  int height = 0;
+  int channels = 0;
+  ImageUsage usage = ImageUsage::unknown;
+  unsigned char *data = nullptr;
+  uint32_t gpuImageId = 0;
+  std::string sourcePath;
 };
 
 struct SubMesh {
@@ -65,16 +70,24 @@ struct FrameConstants {
   uint64_t vertexBufferAddress = 0;
   uint64_t materialBufferAddress = 0;
   uint64_t renderItemsAddress = 0;
+  uint64_t lightsBufferAddress = 0;
+  glm::vec3 camPosition;
+  uint32_t numDirLights = 0;
+  uint32_t numPointLights = 0;
+  uint32_t numSpotLights = 0;
 };
 
 struct Texture {
+  std::string name;
   uint32_t imageId = 0;
   uint32_t samplerId = 0;
 };
 
 struct Material {
   glm::vec4 baseColor = glm::vec4(1, 1, 1, 1);
-  uint32_t textureIndex = 0;
+  float roughness;
+  uint32_t baseColorTextureIndex = 0;
+  uint32_t metallicRoughnessTextureIndex = 0;
 };
 
 struct RenderItem {
@@ -92,6 +105,7 @@ struct FrameResources {
   GPUBuffer renderItemBuffer;
   VkDrawIndexedIndirectCommand *indirectDrawPtr = nullptr;
   RenderItem *renderItemPtr = nullptr;
+  GPUBuffer lightsBuffer;
 };
 
 enum class CameraType { orbit, firstPerson };
@@ -109,12 +123,27 @@ struct Camera {
   float pitch = 0;
 };
 
+enum class LightType : uint32_t { directional, point, spot };
+
+struct Light {
+  LightType type = LightType::point;
+  glm::vec3 position = glm::vec3(0.0f);
+  glm::vec3 color = glm::vec3(1.0f);
+  glm::vec3 direction = glm::vec3(0, 0, -1);
+  float intensity = 1.0f;
+  float intensityFactor = 1.0f;
+  float range = 30.0f;
+  float innerConeAngle = 0;
+  float outerConeAngle = glm::quarter_pi<float>();
+};
+
 class Application {
   constexpr static uint32_t VulkanVersion{VK_API_VERSION_1_4};
   constexpr static VkFormat swapchainFormat{VK_FORMAT_B8G8R8A8_SRGB};
   constexpr static VkFormat depthFormat{VK_FORMAT_D32_SFLOAT};
   constexpr static uint32_t MaxFramesInFlight{2};
   constexpr static size_t MaxTextures = 1024;
+  constexpr static size_t MaxLights = 32;
 
   SDL_Window *m_window = nullptr;
   uint32_t m_width = 1280;
@@ -122,6 +151,7 @@ class Application {
   bool m_running = false;
   uint64_t m_frameIndex = 0;
   uint64_t m_nextSignalValue = MaxFramesInFlight + 1;
+  double m_globalTime = 0;
 
   // Vulkan core
   VkInstance m_vulkanInstance = nullptr;
@@ -198,10 +228,22 @@ class Application {
   // Mouse
   float m_mouseSensitivity = 0.3f;
 
+  // Lights
+  std::vector<Light> m_lights;
+  std::vector<Light> m_lightsSorted;
+  uint32_t m_numDirLights = 0;
+  uint32_t m_numPointLights = 0;
+  uint32_t m_numSpotLights = 0;
+
   // View and Projection matrices
   glm::mat4 m_matView;
   glm::mat4 m_matProj;
   glm::mat4 m_viewProjMatrix;
+
+  // Gameplay related
+  uint32_t m_flashlightId = 0;
+  uint32_t m_redLightId = 0;
+  uint32_t m_blueLightId = 0;
 
   void showError(const std::string &errorMessage) const;
 
@@ -223,6 +265,7 @@ class Application {
   bool createSyncResources();
   bool createCommandBuffers();
   bool createIndirectDrawBuffers();
+  bool createResourceBuffers();
 
   // RENDER
   void render();
@@ -234,10 +277,7 @@ class Application {
   void submitTransientCommandBuffer(VkCommandBuffer commandBuffer);
 
   // Image
-  std::pair<uint32_t, GPUBuffer> createImage(VkCommandBuffer commandBuffer,
-                                             unsigned char *imageData,
-                                             uint32_t width, uint32_t height,
-                                             int channels);
+  GPUBuffer createImage(VkCommandBuffer commandBuffer, const Image &image);
 
   GPUBuffer createBuffer(VkBufferUsageFlags usage, size_t byteSize,
                          bool mappable, VmaMemoryUsage memoryUsage);
@@ -247,23 +287,32 @@ class Application {
   // GLTF
   void loadGltf(const std::string &filepath);
 
-  std::vector<Image> loadImages(const tg3_model &model,
-                                const std::filesystem::path &imageDir);
-  std::vector<uint32_t> uploadImages(const std::vector<Image> &images);
+  void loadImages(const tg3_model &model, std::vector<Image> &images,
+                  const std::filesystem::path &imageDir);
+  void uploadImages(const std::vector<Image> &images);
   std::vector<uint32_t> loadSamplers(const tg3_model &model);
   std::vector<uint32_t> loadTextures(const tg3_model &model,
                                      const std::vector<uint32_t> &imageIds,
                                      const std::vector<uint32_t> &samplerIds);
   std::vector<uint32_t> loadMaterials(const tg3_model &model,
-                                      const std::vector<uint32_t> &textureIds);
+                                      const std::vector<uint32_t> &samplerIds,
+                                      std::vector<Image> &images);
   std::vector<uint32_t> loadMeshes(const tg3_model &model,
                                    const std::vector<uint32_t> &materialIds);
+  std::vector<uint32_t> loadLights(const tg3_model &model);
+
+  uint32_t nextGPUImage();
 
   uint32_t importNode(NodeWorld &nodeWorld, const tg3_model &model,
                       int32_t nodeIndex, uint32_t parentId,
-                      uint32_t prevSiblingId, std::vector<uint32_t> &meshIds);
+                      uint32_t prevSiblingId, std::vector<uint32_t> &meshIds,
+                      std::vector<uint32_t> &lightIds);
+  void onNodeImported(const Node &node, uint32_t nodeId);
+
   uint32_t addBuffer(const GPUBuffer &buffer);
   void updateTextureDescriptors() const;
+
+  void update();
 
 public:
   bool initialize();

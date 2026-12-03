@@ -15,7 +15,6 @@
 
 #include <iostream>
 #include <print>
-#include <unordered_map>
 
 void Application::showError(const std::string &errorMessage) const {
   SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_ERROR, "Error", errorMessage.c_str(),
@@ -26,10 +25,15 @@ bool Application::initialize() {
   SDL_InitSubSystem(SDL_INIT_VIDEO);
 
   m_window = SDL_CreateWindow("Vulkan Test", m_width, m_height,
-                              SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE);
+                              SDL_WINDOW_VULKAN | SDL_WINDOW_RESIZABLE |
+                                  SDL_WINDOW_FULLSCREEN);
   if (!m_window) {
     showError("Error creating window");
     return false;
+  }
+
+  if (!SDL_SetWindowRelativeMouseMode(m_window, true)) {
+    showError("Failed to set relative mouse mode");
   }
 
   // Setup renderer
@@ -58,14 +62,15 @@ bool Application::loadData() {
       .width = 1,
       .height = 1,
       .channels = 4,
+      .usage = ImageUsage::srgb,
       .data = reinterpret_cast<unsigned char *>(&whitePixelData),
+      .gpuImageId = nextGPUImage(),
+      .sourcePath = "Fallback Image",
   };
 
   VkCommandBuffer whiteImgCmdBuff = startTransientCommandBuffer();
-  auto [whiteImageId, whiteStagingBuffer] =
-      createImage(whiteImgCmdBuff, whitePixel.data, whitePixel.width,
-                  whitePixel.height, whitePixel.channels);
-  m_whitePixelImageId = whiteImageId;
+  GPUBuffer whiteStagingBuffer = createImage(whiteImgCmdBuff, whitePixel);
+  m_whitePixelImageId = whitePixel.gpuImageId;
   submitTransientCommandBuffer(whiteImgCmdBuff); // Submit and wait
   vmaDestroyBuffer(m_vmaAllocator, whiteStagingBuffer.vkBuffer,
                    whiteStagingBuffer.allocation);
@@ -98,11 +103,6 @@ bool Application::loadData() {
 
   // Start loading scene data
   loadGltf(RESOURCES_PATH "models/Sponza/glTF/Sponza.gltf");
-
-  // Scale root node
-  Node &root = m_nodeWorld.getNode(m_rootNodeId);
-  root.setScale(glm::vec3(0.01, 0.01, 0.01));
-  root.setTranslation(glm::vec3(0, -5, 0));
 
   // Staging buffers for geo data
   GPUBuffer vertexBufferStage =
@@ -255,21 +255,28 @@ void Application::loadGltf(const std::string &filepath) {
   }
   tg3_error_stack_free(&errors);
 
+  // Load materials and detect image usage type
+  std::vector<uint32_t> samplerIds = loadSamplers(model);
+  std::vector<Image> images(model.images_count);
+  std::vector<uint32_t> materialIds = loadMaterials(model, samplerIds, images);
+
+  // Load images into RAM
   std::filesystem::path imageDir =
       std::filesystem::path(filepath).parent_path();
-  std::vector<Image> images =
-      loadImages(model, imageDir); // Load images into RAM
-  std::vector<uint32_t> imageIds =
-      uploadImages(images); // Upload images to VRAM
+  loadImages(model, images, imageDir);
+
+  // Upload images to VRAM
+  uploadImages(images);
+
   // Free image memory after uploading to VRAM
   for (const Image &image : images) {
-    stbi_image_free(image.data);
+    if (image.data) {
+      stbi_image_free(image.data);
+    }
   }
 
-  std::vector<uint32_t> samplerIds = loadSamplers(model);
-  std::vector<uint32_t> textureIds = loadTextures(model, imageIds, samplerIds);
-  std::vector<uint32_t> materialIds = loadMaterials(model, textureIds);
   std::vector<uint32_t> meshIds = loadMeshes(model, materialIds);
+  std::vector<uint32_t> lightIds = loadLights(model);
 
   // Import scene nodes
   const tg3_scene *scene =
@@ -279,7 +286,7 @@ void Application::loadGltf(const std::string &filepath) {
   // present)
   for (int i = 0; i < scene->nodes_count; i++) {
     uint32_t nodeId = importNode(m_nodeWorld, model, scene->nodes[i], 0,
-                                 m_lastRootNodeId, meshIds);
+                                 m_lastRootNodeId, meshIds, lightIds);
     if (!m_rootNodeId) { // First root node
       m_rootNodeId = nodeId;
       m_lastRootNodeId = nodeId;
@@ -287,6 +294,7 @@ void Application::loadGltf(const std::string &filepath) {
       m_lastRootNodeId = nodeId;
     }
   }
+
   // If there is no camera, create one
   if (!m_cameraNodeId) {
     auto [node, nodeId] = m_nodeWorld.createNode();
@@ -304,41 +312,37 @@ void Application::loadGltf(const std::string &filepath) {
   std::print("GLTF Loading Successful\n\n");
 }
 
-std::vector<Image>
-Application::loadImages(const tg3_model &model,
-                        const std::filesystem::path &imageDir) {
-  std::vector<Image> images(model.images_count);
+void Application::loadImages(const tg3_model &model, std::vector<Image> &images,
+                             const std::filesystem::path &imageDir) {
   for (int i = 0; i < model.images_count; i++) {
     Image &img = images[i];
-    std::filesystem::path imagePath = imageDir / model.images[i].uri.data;
-    std::print("Loading image {}/{}: {}\n", i + 1, model.images_count,
-               model.images[i].uri.data);
-    img.data = stbi_load(imagePath.string().c_str(), &img.width, &img.height,
-                         &img.channels, 4);
-    if (!img.data) {
-      showError("Failed to load image: " + imagePath.string());
+    if (img.usage != ImageUsage::unknown) {
+      std::filesystem::path imagePath = imageDir / model.images[i].uri.data;
+      std::print("Loading image {}/{}: {}\n", i + 1, model.images_count,
+                 model.images[i].uri.data);
+      img.data = stbi_load(imagePath.string().c_str(), &img.width, &img.height,
+                           &img.channels, 4);
+      img.sourcePath = imagePath.string();
+      if (!img.data) {
+        showError("Failed to load image: " + imagePath.string());
+      }
+    } else {
+      std::print("Skipping image {}/{}: {}\n", i + 1, model.images_count,
+                 model.images[i].uri.data);
     }
   }
-  return images; // Vector is moved into calling code
 }
 
-std::vector<uint32_t>
-Application::uploadImages(const std::vector<Image> &images) {
+void Application::uploadImages(const std::vector<Image> &images) {
   VkCommandBuffer commandBuffer = startTransientCommandBuffer();
   std::vector<GPUBuffer> stagingBuffers;
   stagingBuffers.reserve(images.size());
 
   // Upload images to GPU textures
-  std::vector<uint32_t> imageIds(images.size());
-  for (int i = 0; i < images.size(); i++) {
-    const Image &image = images[i];
-    if (image.data) {
-      auto [imageId, stagingTexBuffer] =
-          createImage(commandBuffer, image.data, image.width, image.height, 4);
-      imageIds[i] = imageId;
+  for (const Image &image : images) {
+    if (image.data && image.usage != ImageUsage::unknown) {
+      GPUBuffer stagingTexBuffer = createImage(commandBuffer, image);
       stagingBuffers.push_back(stagingTexBuffer);
-    } else {
-      imageIds[i] = m_whitePixelImageId; // Fallback to white pixel texture
     }
   }
 
@@ -348,8 +352,6 @@ Application::uploadImages(const std::vector<Image> &images) {
   for (GPUBuffer &stageBuff : stagingBuffers) {
     vmaDestroyBuffer(m_vmaAllocator, stageBuff.vkBuffer, stageBuff.allocation);
   }
-
-  return imageIds;
 }
 
 std::vector<uint32_t> Application::loadSamplers(const tg3_model &model) {
@@ -447,27 +449,68 @@ Application::loadTextures(const tg3_model &model,
 
 std::vector<uint32_t>
 Application::loadMaterials(const tg3_model &model,
-                           const std::vector<uint32_t> &textureIds) {
+                           const std::vector<uint32_t> &samplerIds,
+                           std::vector<Image> &images) {
   std::vector<uint32_t> materialIds(model.materials_count);
+
   for (int i = 0; i < model.materials_count; i++) {
     const tg3_material *tg3mat = &model.materials[i];
-    m_materials.push_back(Material{
-        .baseColor =
-            glm::vec4(tg3mat->pbr_metallic_roughness.base_color_factor[0],
-                      tg3mat->pbr_metallic_roughness.base_color_factor[1],
-                      tg3mat->pbr_metallic_roughness.base_color_factor[2],
-                      tg3mat->pbr_metallic_roughness.base_color_factor[3]),
-        .textureIndex =
-            (tg3mat->pbr_metallic_roughness.base_color_texture.index != -1)
-                ? (textureIds[tg3mat->pbr_metallic_roughness.base_color_texture
-                                  .index] -
-                   1)
-                : 0,
-    });
+    Material mat;
+
+    // Basic fields
+    mat.baseColor =
+        glm::vec4(tg3mat->pbr_metallic_roughness.base_color_factor[0],
+                  tg3mat->pbr_metallic_roughness.base_color_factor[1],
+                  tg3mat->pbr_metallic_roughness.base_color_factor[2],
+                  tg3mat->pbr_metallic_roughness.base_color_factor[3]);
+    mat.roughness = tg3mat->pbr_metallic_roughness.roughness_factor;
+
+    const auto processTexture = [this, &images,
+                                 &samplerIds](const tg3_texture &tex,
+                                              ImageUsage imageUsage) {
+      assert(m_textures.size() < MaxTextures && "Exceeding max texture count");
+      // Set appropriate image usage and pre-create GPUImage ID
+      Image &img = images[tex.source];
+      img.usage = imageUsage;
+      if (!img.gpuImageId) {
+        img.gpuImageId = nextGPUImage();
+      } else if (img.usage != imageUsage) {
+        std::print("*** WARN: Multi image usage is unsupported\n");
+      }
+
+      // Create texture GPUImage/Sampler combo
+      uint32_t textureIndex = m_textures.size();
+      m_textures.push_back(
+          Texture{.name = tex.name.data != nullptr ? tex.name.data : "",
+                  .imageId = img.gpuImageId,
+                  .samplerId = samplerIds[tex.sampler]});
+      return textureIndex;
+    };
+
+    // Texture maps and image usage detection
+    if (tg3mat->pbr_metallic_roughness.base_color_texture.index != -1) {
+      const tg3_texture &tex = model.textures[tg3mat->pbr_metallic_roughness
+                                                  .base_color_texture.index];
+      mat.baseColorTextureIndex = processTexture(tex, ImageUsage::srgb);
+    }
+    if (tg3mat->pbr_metallic_roughness.metallic_roughness_texture.index != -1) {
+      const tg3_texture &tex =
+          model.textures[tg3mat->pbr_metallic_roughness
+                             .metallic_roughness_texture.index];
+      mat.metallicRoughnessTextureIndex =
+          processTexture(tex, ImageUsage::nonColor);
+    }
+
+    m_materials.push_back(mat);
     materialIds[i] = m_materials.size();
   }
 
   return materialIds;
+}
+
+uint32_t Application::nextGPUImage() {
+  m_images.push_back(GPUImage{});
+  return static_cast<uint32_t>(m_images.size());
 }
 
 std::vector<uint32_t>
@@ -584,13 +627,83 @@ Application::loadMeshes(const tg3_model &model,
   return meshIds;
 }
 
+std::vector<uint32_t> Application::loadLights(const tg3_model &model) {
+  std::vector<uint32_t> lightIds;
+
+  // Scene lights
+  for (int i = 0; i < model.ext.extensions_count; i++) {
+    const tg3_extension &ext = model.ext.extensions[i];
+    if (strcmp(ext.name.data, "KHR_lights_punctual") == 0) {
+      const tg3_value &extVal = ext.value;
+      const tg3_value &lightsArray = extVal.object_data[0].value;
+      const int lightCount = lightsArray.array_count;
+      lightIds.reserve(lightCount);
+      m_lights.reserve(m_lights.size() + lightCount);
+      m_lightsSorted.resize(m_lights.size() + lightCount);
+
+      for (int li = 0; li < lightCount; li++) {
+        const tg3_value &tg3Light = lightsArray.array_data[li];
+        Light light;
+
+        // Read light details
+        for (int oi = 0; oi < tg3Light.object_count; oi++) {
+          const tg3_kv_pair &pair = tg3Light.object_data[oi];
+
+          // Check light type and track accordingly
+          if (strcmp(pair.key.data, "type") == 0) {
+            if (strcmp(pair.value.string_val.data, "directional") == 0) {
+              m_numDirLights++;
+              std::print("Directional Light Num. {}\n", m_numDirLights);
+              light.type = LightType::directional;
+            } else if (strcmp(pair.value.string_val.data, "point") == 0) {
+              m_numPointLights++;
+              std::print("Point Light Num. {}\n", m_numPointLights);
+              light.type = LightType::point;
+            } else if (strcmp(pair.value.string_val.data, "spot") == 0) {
+              m_numSpotLights++;
+              std::print("Spot Light Num. {}\n", m_numSpotLights);
+              light.type = LightType::spot;
+            }
+          } else if (strcmp(pair.key.data, "color") == 0) {
+            const tg3_value &colorVal = pair.value;
+            const tg3_value *colorArr = colorVal.array_data;
+            for (int ci = 0; ci < colorVal.array_count; ci++) {
+              light.color[ci] = colorArr[ci].type == TG3_VALUE_REAL
+                                    ? colorArr[ci].real_val
+                                    : colorArr[ci].int_val;
+            }
+          } else if (strcmp(pair.key.data, "intensity") == 0) {
+            light.intensity = pair.value.type == TG3_VALUE_REAL
+                                  ? pair.value.real_val
+                                  : pair.value.int_val;
+          } else if (strcmp(pair.key.data, "spot") == 0) {
+            for (int soi = 0; soi < pair.value.object_count; soi++) {
+              const tg3_kv_pair &spotObj = pair.value.object_data[soi];
+              if (strcmp(spotObj.key.data, "innerConeAngle") == 0) {
+                light.innerConeAngle = spotObj.value.real_val;
+              } else if (strcmp(spotObj.key.data, "outerConeAngle") == 0) {
+                light.outerConeAngle = spotObj.value.real_val;
+              }
+            }
+          }
+        }
+        m_lights.push_back(light);
+        lightIds.push_back(m_lights.size());
+      }
+    }
+  }
+  return lightIds;
+}
+
 uint32_t Application::importNode(NodeWorld &nodeWorld, const tg3_model &model,
                                  int32_t nodeIndex, uint32_t parentId,
                                  uint32_t prevSiblingId,
-                                 std::vector<uint32_t> &meshIds) {
+                                 std::vector<uint32_t> &meshIds,
+                                 std::vector<uint32_t> &lightIds) {
   const tg3_node &tg3Node = model.nodes[nodeIndex];
 
   auto [node, nodeId] = nodeWorld.createNode();
+  node.setName(tg3Node.name.data != nullptr ? tg3Node.name.data : "No Name");
   node.parentId = parentId;
 
   if (tg3Node.has_matrix) {
@@ -627,6 +740,9 @@ uint32_t Application::importNode(NodeWorld &nodeWorld, const tg3_model &model,
     m_camera.up = glm::cross(m_camera.right, m_camera.forward);
     m_camera.yaw = atan2(-m_camera.forward.x, -m_camera.forward.z);
     m_camera.pitch = asinf(m_camera.forward.y);
+  } else if (tg3Node.light != -1) {
+    std::print("Light node name: {}\n", node.getName());
+    node.lightId = lightIds[tg3Node.light];
   }
 
   if (prevSiblingId) {
@@ -637,16 +753,33 @@ uint32_t Application::importNode(NodeWorld &nodeWorld, const tg3_model &model,
   uint32_t lastChildId = 0;
   for (int i = 0; i < tg3Node.children_count; i++) {
     int32_t childIndex = tg3Node.children[i];
-    lastChildId =
-        importNode(nodeWorld, model, childIndex, nodeId, lastChildId, meshIds);
+    lastChildId = importNode(nodeWorld, model, childIndex, nodeId, lastChildId,
+                             meshIds, lightIds);
 
     // Set parent's first child id field
     if (!node.firstChildId) {
       node.firstChildId = lastChildId;
     }
   }
+  onNodeImported(node, nodeId);
 
   return nodeId;
+}
+
+void Application::onNodeImported(const Node &node, uint32_t nodeId) {
+  if (node.getName() == "Flashlight") {
+    std::print("*** Flashlight found\n");
+    m_flashlightId = nodeId;
+  } else if (node.getName() == "Point.001") {
+    std::print("*** RedLight found\n");
+    m_redLightId = nodeId;
+  } else if (node.getName() == "Point.002") {
+    std::print("*** BlueLight found\n");
+    m_blueLightId = nodeId;
+    Node &node = m_nodeWorld.getNode(nodeId);
+    Light &light = m_lights[node.lightId - 1];
+    light.range = 5.0f;
+  }
 }
 
 uint32_t Application::addBuffer(const GPUBuffer &buffer) {
@@ -720,6 +853,10 @@ void Application::shutdown() {
     vmaUnmapMemory(m_vmaAllocator, res.renderItemBuffer.allocation);
     vkDestroyBuffer(m_device, res.renderItemBuffer.vkBuffer, nullptr);
     vmaFreeMemory(m_vmaAllocator, res.renderItemBuffer.allocation);
+
+    // Light
+    vkDestroyBuffer(m_device, res.lightsBuffer.vkBuffer, nullptr);
+    vmaFreeMemory(m_vmaAllocator, res.lightsBuffer.allocation);
   }
   // Cleanup command buffer pool
   vkDestroyCommandPool(m_device, m_commandPool, nullptr);
@@ -780,6 +917,7 @@ void Application::run() {
   while (m_running) {
     uint64_t nowTime = SDL_GetTicks();
     const float deltaTime = (nowTime - prevTime) / 1000.0f;
+    m_globalTime += deltaTime;
     prevTime = nowTime;
 
     // Event handling
@@ -787,7 +925,6 @@ void Application::run() {
     while (SDL_PollEvent(&event)) {
       if (event.type == SDL_EVENT_QUIT) {
         m_running = false;
-        break;
       } else if (event.type == SDL_EVENT_WINDOW_RESIZED) {
         m_width = event.window.data1;
         m_height = event.window.data2;
@@ -806,6 +943,20 @@ void Application::run() {
               m_window, (SDL_GetWindowFlags(m_window) & SDL_WINDOW_FULLSCREEN)
                             ? false
                             : true);
+        } else if (event.key.scancode == SDL_SCANCODE_F) {
+          // Get flashlight node and light
+          const Node &flashlightNode = m_nodeWorld.getNode(m_flashlightId);
+          Light &light = m_lights[flashlightNode.lightId - 1];
+          static float flashIntensity = light.intensity; // Evaluated once
+
+          // Toggle light on/off via intensity
+          if (light.type == LightType::spot) {
+            if (light.intensity == 0) {
+              light.intensity = flashIntensity;
+            } else {
+              light.intensity = 0;
+            }
+          }
         }
       }
     }
@@ -872,8 +1023,42 @@ void Application::run() {
       camNode.setTranslation(translation);
     }
 
+    update();
     updateViewMatrix();
     render();
+  }
+}
+
+void Application::update() {
+  if (m_redLightId) {
+    Node &redLight = m_nodeWorld.getNode(m_redLightId);
+    Light &light = m_lights[redLight.lightId - 1];
+
+    float waveA = sinf(m_globalTime * 0.95f);
+    float waveC = sinf(m_globalTime * 4.21f);
+
+    float modulatedTime = (m_globalTime * 15.13f) + (waveC * 15.0f);
+    float waveB = sinf(modulatedTime);
+
+    if (waveA < -0.80f) {
+      light.intensityFactor = 0.0f;
+    } else if (waveA < -0.25f) {
+      light.intensityFactor = (waveB > 0.1f) ? 0.5f : 0.1f;
+    } else {
+      light.intensityFactor = 1.0f;
+    }
+  }
+  if (m_blueLightId) {
+    Node &blueLight = m_nodeWorld.getNode(m_blueLightId);
+    Light &light = m_lights[blueLight.lightId - 1];
+
+    float monitorSlowRoll =
+        sinf(m_globalTime * 1.75f); // Cycles gently every ~3.5 seconds
+    float phosphorMicroHum =
+        sinf(m_globalTime * 47.11f); // Tiny high-frequency voltage chatter
+    float wave = (monitorSlowRoll * 0.08f) + (phosphorMicroHum * 0.04f);
+
+    light.intensityFactor = 0.92f + wave;
   }
 }
 
@@ -941,6 +1126,10 @@ bool Application::initializeVulkan() {
   if (!createIndirectDrawBuffers()) {
     showError("Couldn't create buffers for indirect-drawing");
     return false;
+  }
+
+  if (!createResourceBuffers()) {
+    showError("Couldn't create resource buffers");
   }
 
   return true;
@@ -1721,6 +1910,20 @@ bool Application::createIndirectDrawBuffers() {
   return true;
 }
 
+bool Application::createResourceBuffers() {
+  for (auto &res : m_frameResources) {
+    const size_t lightBuffSize = MaxLights * sizeof(Light);
+    res.lightsBuffer =
+        createBuffer(VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
+                         VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+                     lightBuffSize, true, VMA_MEMORY_USAGE_AUTO);
+    if (!res.lightsBuffer.vkBuffer) {
+      return false;
+    }
+  }
+  return true;
+}
+
 void Application::render() {
   // First check if swapchain is valid
   if (m_requireSwapchainRecreate) {
@@ -1800,6 +2003,14 @@ void Application::render() {
             .materialIndex = subMesh.materialId - 1,
         };
         drawIndex++;
+      }
+    } else if (node->lightId) {
+      Light &light = m_lights[node->lightId - 1];
+      light.position = matWorld * glm::vec4(0, 0, 0, 1);
+
+      if (light.type == LightType::spot ||
+          light.type == LightType::directional) {
+        light.direction = matWorld * glm::vec4(0, 0, -1, 0);
       }
     }
 
@@ -1897,6 +2108,14 @@ void Application::render() {
   frameConsts.vertexBufferAddress = vertBuffer.deviceAddress;
   frameConsts.materialBufferAddress = materialBuffer.deviceAddress;
   frameConsts.renderItemsAddress = res.renderItemBuffer.deviceAddress;
+  frameConsts.lightsBufferAddress = res.lightsBuffer.deviceAddress;
+  frameConsts.numDirLights = m_numDirLights;
+  frameConsts.numPointLights = m_numPointLights;
+  frameConsts.numSpotLights = m_numSpotLights;
+
+  const Node &camNode = m_nodeWorld.getNode(m_cameraNodeId);
+  frameConsts.camPosition = camNode.getTranslation();
+
   vkCmdPushConstants(res.commandBuffer, m_pipelineLayout,
                      VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
                      0, sizeof(FrameConstants), &frameConsts);
@@ -1904,6 +2123,16 @@ void Application::render() {
   GPUBuffer &idxBuffer = m_buffers[m_indexBufferId - 1];
   vkCmdBindIndexBuffer(res.commandBuffer, idxBuffer.vkBuffer, 0,
                        VK_INDEX_TYPE_UINT32);
+
+  // Update light buffer
+  std::copy(m_lights.begin(), m_lights.end(), m_lightsSorted.begin());
+  std::sort(m_lightsSorted.begin(), m_lightsSorted.end(),
+            [](const Light &l1, const Light &l2) {
+              return static_cast<uint32_t>(l1.type) <
+                     static_cast<uint32_t>(l2.type);
+            });
+  mapCopyBufferData(res.lightsBuffer, 0, m_lightsSorted.data(),
+                    m_lightsSorted.size() * sizeof(Light));
 
   // Begin dynamic rendering
   vkCmdBeginRendering(res.commandBuffer, &renderingInfo);
@@ -1940,8 +2169,8 @@ void Application::render() {
       .sType = VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2,
       .srcStageMask = VK_PIPELINE_STAGE_2_COLOR_ATTACHMENT_OUTPUT_BIT,
       .srcAccessMask = VK_ACCESS_2_COLOR_ATTACHMENT_WRITE_BIT,
-      .dstStageMask =
-          VK_PIPELINE_STAGE_2_NONE, // cache is flushed, layout is transitioned
+      .dstStageMask = VK_PIPELINE_STAGE_2_NONE, // cache is flushed, layout is
+                                                // transitioned
       .dstAccessMask = 0,
       .oldLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
       .newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
@@ -2051,17 +2280,23 @@ void Application::updateViewMatrix() {
   m_viewProjMatrix = m_matProj * m_matView;
 }
 
-std::pair<uint32_t, GPUBuffer>
-Application::createImage(VkCommandBuffer commandBuffer,
-                         unsigned char *imageData, uint32_t width,
-                         uint32_t height, int channels) {
+GPUBuffer Application::createImage(VkCommandBuffer commandBuffer,
+                                   const Image &image) {
   // Create vk image and allocation
-  VkFormat imageFormat = VK_FORMAT_R8G8B8A8_SRGB;
+  if (image.usage == ImageUsage::unknown) {
+    std::print("*** WARN: Unknown image usage detected\n");
+  }
+  VkFormat imageFormat = image.usage == ImageUsage::srgb
+                             ? VK_FORMAT_R8G8B8A8_SRGB
+                             : VK_FORMAT_R8G8B8A8_UNORM;
+
   VkImageCreateInfo imageInfo{
       .sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
       .imageType = VK_IMAGE_TYPE_2D,
       .format = imageFormat,
-      .extent{.width = width, .height = height, .depth = 1},
+      .extent{.width = static_cast<uint32_t>(image.width),
+              .height = static_cast<uint32_t>(image.height),
+              .depth = 1},
       .mipLevels = 1,
       .arrayLayers = 1,
       .samples = VK_SAMPLE_COUNT_1_BIT,
@@ -2069,12 +2304,13 @@ Application::createImage(VkCommandBuffer commandBuffer,
       .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
       .initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
   };
+
+  GPUImage &gpuImage = m_images[image.gpuImageId - 1];
   VmaAllocationCreateInfo allocInfo{.usage = VMA_MEMORY_USAGE_AUTO};
-  GPUImage gpuImage;
   if (vmaCreateImage(m_vmaAllocator, &imageInfo, &allocInfo, &gpuImage.image,
                      &gpuImage.allocation, nullptr) != VK_SUCCESS) {
     showError("Error creating image");
-    return {0, GPUBuffer{}};
+    return GPUBuffer{};
   }
 
   // Create image view
@@ -2092,7 +2328,7 @@ Application::createImage(VkCommandBuffer commandBuffer,
   if (vkCreateImageView(m_device, &imgViewInfo, nullptr, &gpuImage.imageView) !=
       VK_SUCCESS) {
     showError("Error creating image view");
-    return {0, GPUBuffer{}};
+    return GPUBuffer{};
   }
 
   // Transition image to transfer-DST
@@ -2121,18 +2357,21 @@ Application::createImage(VkCommandBuffer commandBuffer,
   vkCmdPipelineBarrier2(commandBuffer, &transferDepInfo);
 
   // Create staging buffer and issue record copy operation
-  const size_t byteSize = width * height * channels;
+  const size_t byteSize = image.width * image.height * 4;
   GPUBuffer stageBuff = createBuffer(VK_BUFFER_USAGE_TRANSFER_SRC_BIT, byteSize,
                                      true, VMA_MEMORY_USAGE_AUTO_PREFER_HOST);
-  mapCopyBufferData(stageBuff, 0, imageData, byteSize);
+  mapCopyBufferData(stageBuff, 0, image.data, byteSize);
 
   VkBufferImageCopy buffImgCopy{
       .imageSubresource = {.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT,
                            .mipLevel = 0,
                            .baseArrayLayer = 0,
                            .layerCount = 1},
-      .imageExtent = {.width = width, .height = height, .depth = 1},
+      .imageExtent = {.width = static_cast<uint32_t>(image.width),
+                      .height = static_cast<uint32_t>(image.height),
+                      .depth = 1},
   };
+
   vkCmdCopyBufferToImage(commandBuffer, stageBuff.vkBuffer, gpuImage.image,
                          VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &buffImgCopy);
 
@@ -2161,9 +2400,7 @@ Application::createImage(VkCommandBuffer commandBuffer,
   };
   vkCmdPipelineBarrier2(commandBuffer, &shaderReadDepInfo);
 
-  m_images.push_back(gpuImage);
-  const uint32_t imageId = m_images.size();
-  return {imageId, stageBuff};
+  return stageBuff;
 }
 
 GPUBuffer Application::createBuffer(VkBufferUsageFlags usage, size_t byteSize,
